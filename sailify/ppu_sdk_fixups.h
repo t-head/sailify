@@ -13,10 +13,17 @@
  * 2.1.1 -> 20101, 2.2 -> 20200), defined by
  * compatible_wrapper.h from the version sailify detected or the
  * --ppu-sdk-version option.  0 = unknown keeps the legacy shims.
+ * HGGCRT runtime generation (v2/v3, also from compatible_wrapper.h) keys
+ * the runtime-generation-conditional shims; the private
+ * PPU_SDK_HGGCRT_VERSION name avoids the SDK's own HGGCRT_VERSION.
  */
 
 #ifndef PPU_SDK_VERSION
 #define PPU_SDK_VERSION 0
+#endif
+
+#ifndef PPU_SDK_HGGCRT_VERSION
+#define PPU_SDK_HGGCRT_VERSION 3
 #endif
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -454,10 +461,10 @@ static inline acblasStatus_t acblasGemmStridedBatchedEx(acblasHandle_t handle,
 #endif /* !__HGGCCC_RTC__ */
 
 /* PPU SDK's hggc/functional port lacks hggc::maximum / hggc::minimum
- * (CCCL cuda::maximum / cuda::minimum, which sailify maps onto).  < 20300
- * keeps the shim for every 2.2.x patch release.  Device-safe, so it
- * also stays visible under RTC. */
-#if defined(__cplusplus) && (PPU_SDK_VERSION < 20300)
+ * (CCCL cuda::maximum / cuda::minimum, which sailify maps onto) on every
+ * hggcrt_v2 SDK and on hggcrt_v3 below 2.3; v3 from 2.3 on ships them
+ * natively.  Device-safe, so it also stays visible under RTC. */
+#if defined(__cplusplus) && (PPU_SDK_HGGCRT_VERSION < 3 || PPU_SDK_VERSION < 20300)
 #ifndef __host__
 #define __host__ __attribute__((host))
 #endif
@@ -505,7 +512,7 @@ struct minimum<void> {
 };
 
 }  // namespace hggc
-#endif /* __cplusplus && PPU_SDK_VERSION < 20300 */
+#endif /* __cplusplus && (PPU_SDK_HGGCRT_VERSION < 3 || PPU_SDK_VERSION < 20300) */
 
 #undef PPU_SDK_FIXUPS_POST
 #endif /* PPU_SDK_FIXUPS_POST */

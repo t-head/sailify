@@ -961,6 +961,9 @@ def _masked_replace(source, regex, repl, mask_includes=False):
 _NS_RE_CACHE: Dict[tuple, re.Pattern] = {}
 
 _NS_WS = " \t\r\n\x0b\x0c"
+# Tokens that may close a function / lambda declarator before `->`.
+_NS_TRAILING_RETURN_END = (')', 'const', 'volatile', 'noexcept', 'mutable',
+                           'constexpr', 'consteval', '&')
 _NS_IDENT = re.compile(r"[A-Za-z_]\w*")
 # Keywords after which a following ::name is still the global scope;
 # any other identifier there means a nested qualification (foo ::name).
@@ -1088,13 +1091,16 @@ def _ns_line_comment_start(source, start, end):
 def _ns_prev_token(source, pos):
     """(token, start) of the last significant token before *pos*, or
     (None, 0) at start of file.  Skips whitespace and comments (directive
-    lines and backslash splices are logical-line boundaries)."""
+    lines are scan boundaries, backslash splices are followed)."""
     i = pos
     while i > 0:
         c = source[i - 1]
         if c in _NS_WS:
+            spliced = c == '\n' and _ns_prev_line_spliced(source, i)
+            if spliced:
+                i -= 1
             i -= 1
-            if c == '\n' and _ns_crossed_directive(source, i):
+            if c == '\n' and not spliced and _ns_crossed_directive(source, i):
                 return None, 0
         elif i >= 2 and source[i - 2:i] == '*/':
             j = source.rfind('/*', 0, i - 2)
@@ -1209,7 +1215,12 @@ def _namespace_repl_factory(ns_map, source):
                 prev, prev_start = before, before_start
         if prev == '.' or (
                 prev == '>' and prev_start > 0 and source[prev_start - 1] == '-'):
-            # p->cub::run() / p. cub::run(): member access, not a namespace.
+            # p->cub::run(): member access, not a namespace; `) -> cub::x`
+            # is a trailing return type.
+            if prev == '>':
+                arrow_arg, _ = _ns_prev_token(source, prev_start - 1)
+                if arrow_arg in _NS_TRAILING_RETURN_END:
+                    return ns_map[word] if nxt == '::' else match.group(0)
             return match.group(0)
         if nxt == '::':
             return ns_map[word]

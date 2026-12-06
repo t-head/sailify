@@ -460,11 +460,10 @@ static inline acblasStatus_t acblasGemmStridedBatchedEx(acblasHandle_t handle,
 #endif /* __cplusplus */
 #endif /* !__HGGCCC_RTC__ */
 
-/* PPU SDK's hggc/functional port lacks hggc::maximum / hggc::minimum
- * (CCCL cuda::maximum / cuda::minimum, which sailify maps onto) on every
- * hggcrt_v2 SDK and on hggcrt_v3 below 2.3; v3 from 2.3 on ships them
- * natively.  Device-safe, so it also stays visible under RTC. */
-#if defined(__cplusplus) && (PPU_SDK_HGGCRT_VERSION < 3 || PPU_SDK_VERSION < 20300)
+/* SDK 2.3.0 builds can differ in which reduction functors they provide.
+ * Prefer the SDK's native headers when present. Keep the fallback visible
+ * under RTC as well. */
+#if defined(__cplusplus)
 #ifndef __host__
 #define __host__ __attribute__((host))
 #endif
@@ -473,6 +472,7 @@ static inline acblasStatus_t acblasGemmStridedBatchedEx(acblasHandle_t handle,
 #endif
 namespace hggc {
 
+#if !__has_include(<hggc/__functional/maximum.h>)
 template <class T = void>
 struct maximum {
     __host__ __device__ constexpr T operator()(const T& lhs, const T& rhs) const
@@ -492,6 +492,9 @@ struct maximum<void> {
     }
 };
 
+#endif /* maximum fallback */
+
+#if !__has_include(<hggc/__functional/minimum.h>)
 template <class T = void>
 struct minimum {
     __host__ __device__ constexpr T operator()(const T& lhs, const T& rhs) const
@@ -511,8 +514,17 @@ struct minimum<void> {
     }
 };
 
+#endif /* minimum fallback */
+
 }  // namespace hggc
-#endif /* __cplusplus && (PPU_SDK_HGGCRT_VERSION < 3 || PPU_SDK_VERSION < 20300) */
+
+#if __has_include(<hggc/__functional/maximum.h>)
+#include <hggc/__functional/maximum.h>
+#endif
+#if __has_include(<hggc/__functional/minimum.h>)
+#include <hggc/__functional/minimum.h>
+#endif
+#endif /* __cplusplus */
 
 #undef PPU_SDK_FIXUPS_POST
 #endif /* PPU_SDK_FIXUPS_POST */

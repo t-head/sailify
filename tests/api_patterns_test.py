@@ -1184,9 +1184,12 @@ def test_sdk23_compat_shims(tmp):
     else:
         with open(fixups) as f:
             gate = f.read()
-        needle = "PPU_SDK_HGGCRT_VERSION < 3 || PPU_SDK_VERSION < 20300"
-        if needle not in gate:
-            failures.append("maximum/minimum gate missing: " + needle)
+        for name in ("maximum", "minimum"):
+            header = f"<hggc/__functional/{name}.h>"
+            if f"#if !__has_include({header})" not in gate:
+                failures.append(f"{name} fallback is not gated on {header}")
+            if f"#include {header}" not in gate:
+                failures.append(f"{name} native header is not included")
     for rt, want in ((2, "#define PPU_SDK_HGGCRT_VERSION 2"),
                      (3, "#define PPU_SDK_HGGCRT_VERSION 3")):
         compat = os.path.join(tmp, "shims", "rt%d" % rt)

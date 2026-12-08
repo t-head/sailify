@@ -153,6 +153,30 @@ for c in hello_kernel vector_add shared_reduce ext_lambda events_api header_user
   fi
 done
 
+echo "== phase 3b: compile with translated nvcc options =="
+if ! "$PYTHON" "${SCRIPT_DIR}/lib/map_flags.py" -c -std=c++14 -O2 --extended-lambda \
+  -Xptxas=--split-compile=0 --ptxas-options=-v,--register-usage-level=10 \
+  -Wno-deprecated-declarations -Xptxas --maxrregcount=64 -Xptxas -v \
+  -Xptxas --maxntid 64 \
+  > "${OUT}/trans_flags.txt"; then
+  echo "FAIL translate flags"
+  let FAIL=FAIL+1
+else
+  TFLAGS=""
+  while read -r a; do
+    TFLAGS="${TFLAGS} ${a}"
+  done < "${OUT}/trans_flags.txt"
+  echo "translated flags:${TFLAGS}"
+  read -r cuf < "${OUT}/vector_add.found" || true
+  if [ -n "${cuf}" ] && "${HGCC}" ${TFLAGS} ${INC} ${WRAP} "${cuf}" -o "${OUT}/obj/vector_add_trans.o" 2> "${OUT}/logs/vector_add_trans.log"; then
+    echo "PASS compile translated options"
+    let PASS=PASS+1
+  else
+    echo "FAIL compile translated options (see ${OUT}/logs/vector_add_trans.log)"
+    let FAIL=FAIL+1
+  fi
+fi
+
 echo "== phase 4: compile converted cli_project =="
 INC2="-I${OUT}/cli"
 WRAP2=""
@@ -205,6 +229,53 @@ APF=${APFW#fail=}
 let BPASS=BPASS+APP
 let BFAIL=BFAIL+APF
 let FAIL=FAIL+APRC
+
+echo "== phase 6b: mapping ground-truth integrity =="
+MIRC=0
+"$PYTHON" "${SCRIPT_DIR}/mapping_integrity_test.py" > "${OUT}/logs/mapping_integrity.log" 2>&1 || MIRC=1
+cat "${OUT}/logs/mapping_integrity.log"
+MIP=0
+MIF=0
+grep "^MAPPING_INTEGRITY_SUMMARY" "${OUT}/logs/mapping_integrity.log" > "${OUT}/mis.txt" 2>/dev/null || true
+read -r _ MIPW MIFW _rest < "${OUT}/mis.txt" || true
+MIP=${MIPW#pass=}
+MIF=${MIFW#fail=}
+let BPASS=BPASS+MIP
+let BFAIL=BFAIL+MIF
+let FAIL=FAIL+MIRC
+
+echo "== phase 7: unsupported-API stub probe =="
+PRC=0
+"$PYTHON" "${SCRIPT_DIR}/probe_test.py" > "${OUT}/logs/probe.log" 2>&1 || PRC=1
+cat "${OUT}/logs/probe.log"
+PRP=0
+PRF=0
+grep "^PROBE_SUMMARY" "${OUT}/logs/probe.log" > "${OUT}/prs.txt" 2>/dev/null || true
+read -r _ PRPW PRFW < "${OUT}/prs.txt" || true
+PRP=${PRPW#pass=}
+PRF=${PRFW#fail=}
+# The test may die before printing its summary line.
+PRP=${PRP:-0}
+PRF=${PRF:-0}
+let BPASS=BPASS+PRP
+let BFAIL=BFAIL+PRF
+let FAIL=FAIL+PRC
+
+echo "== phase 8: custom_impl stub customization =="
+CRC=0
+"$PYTHON" "${SCRIPT_DIR}/custom_impl_test.py" > "${OUT}/logs/custom_impl.log" 2>&1 || CRC=1
+cat "${OUT}/logs/custom_impl.log"
+CRP=0
+CRF=0
+grep "^CUSTOM_IMPL_SUMMARY" "${OUT}/logs/custom_impl.log" > "${OUT}/crs.txt" 2>/dev/null || true
+read -r _ CRPW CRFW < "${OUT}/crs.txt" || true
+CRP=${CRPW#pass=}
+CRF=${CRFW#fail=}
+CRP=${CRP:-0}
+CRF=${CRF:-0}
+let BPASS=BPASS+CRP
+let BFAIL=BFAIL+CRF
+let FAIL=FAIL+CRC
 echo ""
 echo "Artifacts and logs kept under: ${OUT}"
 

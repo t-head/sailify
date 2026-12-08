@@ -42017,6 +42017,7 @@
         }
       ],
       "library": "cusparse",
+      "version": {"end": 20299},
       "is_extern_c": false
     },
     {

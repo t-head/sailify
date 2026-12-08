@@ -19,15 +19,17 @@ import json
 import shutil
 import logging
 import fnmatch
+from bisect import bisect_right
 from enum import Enum
 from typing import Iterable, Iterator, Optional, Dict, List
 
 from .cuda_to_ppu_mappings import (
     CUDA_TO_PPU_MAPPINGS,
-    PPU_SDK_2_2_IDENTIFIER_MAP,
+    PPU_SDK_VERSION_MAPPINGS,
 )
 from .unsupported_stubs import write_stubs_header
 from .ppu_sdk_version import (
+    DEFAULT_RUNTIME_API_VERSION,
     detect_ppu_sdk_version,
     detect_runtime_api_version,
     format_version_string,
@@ -132,6 +134,7 @@ def _generate_compat_wrapper_header(version_config=None, ppu_sdk_version=None,
     *ppu_sdk_version* is a (major, minor[, patch]) tuple of the PPU SDK
     (detected by sailify or set via --ppu-sdk-version).  None means unknown
     and yields PPU_SDK_VERSION 0, i.e. the legacy fixup behavior.
+    *runtime_api_version* (hggcrt vN) is baked in as PPU_SDK_HGGCRT_VERSION.
     """
     cfg = dict(_default_version_config(runtime_api_version))
     if version_config:
@@ -211,15 +214,54 @@ def _generate_compat_wrapper_header(version_config=None, ppu_sdk_version=None,
         ppu_sdk_major=ppu_sdk_major,
         ppu_sdk_minor=ppu_sdk_minor,
         ppu_sdk_patch=ppu_sdk_patch,
+        hggcrt_version=(runtime_api_version if runtime_api_version is not None
+                        else DEFAULT_RUNTIME_API_VERSION),
     )
 
 
 # Static compat headers that ship alongside compatible_wrapper.h
 _COMPAT_STATIC_HEADERS = ["hgperf_common.h", "hgperf_host.h", "ppu_sdk_fixups.h", "mma.h", "hggc_fp4.h", "hggc_device_runtime_api.h"]
 
+_SDK_2_3_VERSION_INT = 20300
+
+_SDK23_SHIM_HEADERS = [
+    ("hggc_channel_descriptor.h", "channel_descriptor.h"),
+    ("hggc_driver_functions.h", "driver_functions.h"),
+    ("hggc_driver_types.h", "driver_types.h"),
+    ("hggc_host_defines.h", "host_defines.h"),
+    ("hggc_vector_functions.h", "vector_functions.h"),
+    ("hggc_vector_functions.hpp", "vector_functions.hpp"),
+    ("hggc_vector_types.h", "vector_types.h"),
+    ("hggc_texture_types.h", "texture_types.h"),
+    ("hggc_sanitizer.h", "sanitizer.h"),
+    ("hggc_sanitizer_barrier.h", "sanitizer_barrier.h"),
+    ("hggc_sanitizer_callbacks.h", "sanitizer_callbacks.h"),
+    ("hggc_sanitizer_driver_cbid.h", "sanitizer_driver_cbid.h"),
+    ("hggc_sanitizer_memory.h", "sanitizer_memory.h"),
+    ("hggc_sanitizer_patching.h", "sanitizer_patching.h"),
+    ("hggc_sanitizer_result.h", "sanitizer_result.h"),
+    ("hggc_sanitizer_runtime_cbid.h", "sanitizer_runtime_cbid.h"),
+    ("hggc_sanitizer_stream.h", "sanitizer_stream.h"),
+    ("hggc_surface_types.h", "surface_types.h"),
+]
+
+
+def _generate_sdk_2_3_shim(name, fallback):
+    """Shim header for the PPU_SDK 2v3 renames: pass through to the SDK
+    header with the same name when it exists, otherwise forward to
+    *fallback* (the pre-rename spelling)."""
+    return (
+        f"#if __has_include_next(<{name}>)\n"
+        f"#include_next <{name}>\n"
+        "#else\n"
+        f"#include <{fallback}>\n"
+        "#endif\n"
+    )
+
 
 def write_compat_wrapper_header(compat_dir, version_config=None,
-                                ppu_sdk_version=None, runtime_api_version=None):
+                                ppu_sdk_version=None, runtime_api_version=None,
+                                stub_probe=True):
     """Write compatible_wrapper.h and static compat headers to compat_dir/."""
     os.makedirs(compat_dir, exist_ok=True)
     header_path = os.path.join(compat_dir, "compatible_wrapper.h")
@@ -234,7 +276,18 @@ def write_compat_wrapper_header(compat_dir, version_config=None,
     else:
         log.info("Generated default compatible_wrapper.h in %s", compat_dir)
 
-    write_stubs_header(compat_dir)
+    if stub_probe and ppu_sdk_version is not None:
+        detected = detect_ppu_sdk_version()
+        if detected is None or version_to_int(detected) != version_to_int(ppu_sdk_version):
+            log.warning(
+                "stub probe: requested PPU SDK %s differs from the installed %s; "
+                "falling back to version-gated legacy stubs",
+                format_version_string(ppu_sdk_version),
+                format_version_string(detected) if detected else "unknown",
+            )
+            stub_probe = False
+
+    write_stubs_header(compat_dir, stub_probe=stub_probe)
 
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
     for hdr in _COMPAT_STATIC_HEADERS:
@@ -243,6 +296,25 @@ def write_compat_wrapper_header(compat_dir, version_config=None,
             dst = os.path.join(compat_dir, hdr)
             shutil.copy2(src, dst)
             log.info("Copied %s to %s", hdr, compat_dir)
+
+    if ppu_sdk_version is not None and version_to_int(ppu_sdk_version) >= _SDK_2_3_VERSION_INT:
+        for name, fallback in _SDK23_SHIM_HEADERS:
+            with open(os.path.join(compat_dir, name), "w") as f:
+                f.write(_generate_sdk_2_3_shim(name, fallback))
+    else:
+        # Older/unknown SDK: drop stale 2v3 shims (defaults only).
+        for name, fallback in _SDK23_SHIM_HEADERS:
+            path = os.path.join(compat_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path) as f:
+                    current = f.read()
+            except OSError:
+                continue
+            if current == _generate_sdk_2_3_shim(name, fallback):
+                os.remove(path)
+                log.info("Removed stale 2v3 shim %s", path)
 
 
 # ── File extensions ────────────────────────────────────────────────────
@@ -371,39 +443,25 @@ for _mapping in CUDA_TO_PPU_MAPPINGS:
         _PPU_TRIE.add(_src)
         _PPU_MAP[_src] = _dst
 
+for _kind, _min_version, _mapping in PPU_SDK_VERSION_MAPPINGS:
+    if _kind == "identifier":
+        for _src in _mapping:
+            _PPU_TRIE.add(_src)
+            # Base-map consumers have no SDK selection.
+            _PPU_MAP.setdefault(_src, _src)
+
 _RE_PPU_PREPROCESSOR = re.compile(
     r"(?<!\w)(" + _PPU_TRIE.export_to_regex() + r")(?!\w)"
 )
 
-# ── SDK-version-conditional mappings (PPU SDK >= 2.2) ─────────────────
 
-_SDK_2_2_VERSION_INT = 20200  # version_to_int((2, 2, 0))
-
-_SDK22_MAP: Dict[str, str] = {}
-_SDK22_RE: Optional[re.Pattern] = None
-
-
-def _enable_sdk_2_2_mappings() -> None:
-    """Activate the PPU SDK >= 2.2 identifier group (idempotent)."""
-    global _SDK22_MAP, _SDK22_RE
-    if _SDK22_RE is not None:
-        return
-    trie = Trie()
-    mapping = {}
-    for src, dst in PPU_SDK_2_2_IDENTIFIER_MAP.items():
-        trie.add(src)
-        mapping[src] = dst
-    _SDK22_MAP = mapping
-    _SDK22_RE = re.compile(r"(?<!\w)(" + trie.export_to_regex() + r")(?!\w)")
-
-
-def _maybe_enable_sdk_2_2_mappings(ppu_sdk_version) -> None:
-    global _SDK22_MAP, _SDK22_RE
-    if ppu_sdk_version is not None and version_to_int(ppu_sdk_version) >= _SDK_2_2_VERSION_INT:
-        _enable_sdk_2_2_mappings()
-    else:
-        _SDK22_MAP = {}
-        _SDK22_RE = None
+def _get_versioned_mappings(kind, ppu_sdk_version):
+    version = version_to_int(ppu_sdk_version)
+    mappings = {}
+    for mapping_kind, min_version, mapping in PPU_SDK_VERSION_MAPPINGS:
+        if mapping_kind == kind and version >= version_to_int(min_version):
+            mappings.update(mapping)
+    return mappings
 
 
 # ── Custom mapping support ────────────────────────────────────────────
@@ -561,8 +619,12 @@ def get_ppu_file_path(rel_filepath: str) -> str:
     return rel_filepath
 
 
-def _mask_comments_and_strings(source: str) -> str:
+def _mask_comments_and_strings(source: str, mask_includes: bool = False,
+                               mask_string_contents: bool = False) -> str:
     """Mask comments and char literals with 'x' to gate identifier replacement."""
+    include_ends = {
+        start: end for start, end, _path in _iter_header_names(source)
+    } if mask_includes else {}
     n = len(source)
     in_include = [False] * n
     line_start = 0
@@ -599,12 +661,17 @@ def _mask_comments_and_strings(source: str) -> str:
     while i < n:
         c = source[i]
 
-        if in_include[i]:
+        if in_include[i] and not mask_includes and in_context == '':
             result.append(c)
             i += 1
             continue
 
         if in_context == '':
+            if i in include_ends:
+                end = include_ends[i]
+                result.extend('x' * (end - i))
+                i = end
+                continue
             if c == '/' and i + 1 < n:
                 if source[i + 1] == '/':
                     in_context = '//'
@@ -660,6 +727,13 @@ def _mask_comments_and_strings(source: str) -> str:
                 i += 1
                 continue
             if c == "'":
+                # Digit separator (1'000): not a char literal.
+                if (i > 0 and source[i - 1].isalnum()
+                        and i + 1 < n and source[i + 1].isalnum()
+                        and source[i + 2:i + 3] != "'"):
+                    result.append(c)
+                    i += 1
+                    continue
                 in_context = "'"
                 result.append('x')
                 i += 1
@@ -669,6 +743,14 @@ def _mask_comments_and_strings(source: str) -> str:
 
         elif in_context == '//':
             if c == '\n' or c == '\r':
+                # Backslash splice: the comment continues on the next line.
+                j = i - 1
+                if j >= 0 and source[j] == '\r':
+                    j -= 1
+                if j >= 0 and source[j] == '\\':
+                    result.append('x')
+                    i += 1
+                    continue
                 in_context = ''
                 result.append(c)
             else:
@@ -683,18 +765,25 @@ def _mask_comments_and_strings(source: str) -> str:
 
         elif in_context == '"':
             if c == '\\':
-                result.append(c)
+                result.append('x' if mask_string_contents else c)
                 i += 1
                 if i < n:
-                    result.append(source[i])
+                    result.append('x' if mask_string_contents else source[i])
                     i += 1
                 continue
             if c == '"':
                 in_context = ''
-            result.append(c)
+            result.append('x' if mask_string_contents else c)
             i += 1
 
         elif in_context == "'":
+            if c == '\n' or c == '\r':
+                # Unterminated char literal cannot cross a line: recover so
+                # apostrophes (#error can't, 1'000) do not mask the file tail.
+                in_context = ''
+                result.append(c)
+                i += 1
+                continue
             if c == '\\':
                 result.append('x')
                 i += 1
@@ -713,11 +802,11 @@ def _mask_comments_and_strings(source: str) -> str:
             close_pos = source.find(close_seq, i)
             if close_pos == -1:
                 for j in range(i, n):
-                    result.append(source[j])
+                    result.append('x' if mask_string_contents else source[j])
                 i = n
             else:
                 for j in range(i, close_pos):
-                    result.append(source[j])
+                    result.append('x' if mask_string_contents else source[j])
                 for _ in range(close_pos, close_pos + len(close_seq)):
                     result.append('x')
                 i = close_pos + len(close_seq)
@@ -736,22 +825,65 @@ _BARE_ONLY_INCLUDES = {
 }
 
 
-def _rewrite_include_directives(source: str) -> str:
-    """Apply CUDA_INCLUDE_MAP path replacements specifically in #include directives."""
+_RE_LINE_SPLICE = re.compile(r"\\\r?\n")
+_HEADER_SPACE = r"(?:[ \t\f\v]|/\*(?:[^*]|\*(?!/))*\*/)*"
+_RE_HEADER_NAME = re.compile(
+    rf"(?:^{_HEADER_SPACE}#{_HEADER_SPACE}include(?:_next)?{_HEADER_SPACE}"
+    rf"|(?P<probe>(?<!\w)__has_include(?:_next)?){_HEADER_SPACE}\({_HEADER_SPACE})"
+    r'(?P<header><[^>\r\n]+>|"[^"\r\n]+")'
+    rf"(?(probe)(?={_HEADER_SPACE}\)))",
+    re.MULTILINE,
+)
+
+
+def _iter_header_names(source: str):
+    splice_positions = []
+    splice_shifts = [0]
+
+    def _remove_splice(match):
+        splice_positions.append(match.start() - splice_shifts[-1])
+        splice_shifts.append(splice_shifts[-1] + len(match.group()))
+        return ""
+
+    logical_source = _RE_LINE_SPLICE.sub(_remove_splice, source)
+    probe_mask = None
+    for match in _RE_HEADER_NAME.finditer(logical_source):
+        if match.group("probe") is not None:
+            if probe_mask is None:
+                probe_mask = _mask_comments_and_strings(logical_source)
+            if probe_mask[match.start("probe")] == 'x':
+                continue
+        start, end = match.span("header")
+        # Include delimiters anchor the mask even when the filename starts with a splice.
+        source_start = start + splice_shifts[bisect_right(splice_positions, start)]
+        source_end = end + splice_shifts[bisect_right(splice_positions, end - 1)]
+        yield source_start, source_end, match.group("header")[1:-1]
+
+
+def _rewrite_include_directives(source: str, ppu_sdk_version=None) -> str:
+    """Rewrite header paths in include directives and header probes."""
     from .cuda_to_ppu_mappings import CUDA_INCLUDE_MAP
 
-    _inc_re = re.compile(
-        r'^([ \t]*#[ \t]*include[ \t]+[<"])([^>"]+)([>"])',
-        re.MULTILINE,
-    )
-
-    _sorted_pairs = sorted(CUDA_INCLUDE_MAP.items(), key=lambda kv: -len(kv[0]))
-
-    def _replace(match):
-        prefix = match.group(1)
-        path = match.group(2)
-        suffix = match.group(3)
-
+    mapping = dict(CUDA_INCLUDE_MAP)
+    versioned_includes = _get_versioned_mappings("include", ppu_sdk_version)
+    mapping.update(versioned_includes)
+    include_prefixes = _get_versioned_mappings("include_prefix", ppu_sdk_version)
+    _sorted_pairs = sorted(mapping.items(), key=lambda kv: -len(kv[0]))
+    masked = None
+    parts = []
+    last_end = 0
+    for start, end, path in _iter_header_names(source):
+        # Skip directives inside comments (comments mask every char, so
+        # probe a path char that is not a literal 'x').  String and raw
+        # string bodies stay rewritable, like the identifier passes.
+        if masked is None:
+            masked = _mask_comments_and_strings(source)
+        probe = next(
+            (j for j in range(start + 1, end - 1) if source[j] != 'x'),
+            None,
+        )
+        if probe is not None and masked[probe] == 'x':
+            continue
         new_path = path
 
         if '/' not in new_path and new_path in _BARE_ONLY_INCLUDES:
@@ -767,24 +899,352 @@ def _rewrite_include_directives(source: str) -> str:
             else:
                 last_slash = new_path.rfind('/')
                 filename = new_path[last_slash + 1:] if last_slash >= 0 else new_path
-                if filename == cuda_path:
+                # Versioned root-header renames are root-level only.
+                root_only = '/' not in cuda_path and cuda_path in versioned_includes
+                if filename == cuda_path and not (root_only and last_slash >= 0):
                     if last_slash >= 0:
                         new_path = new_path[:last_slash + 1] + ppu_path
                     else:
                         new_path = ppu_path
-        return prefix + new_path + suffix
 
-    return _inc_re.sub(_replace, source)
+        # Rewrite the leading path component only (thrust/ -> sail/thrust/).
+        # A '.' after the stem would also drag in unrelated project
+        # headers (cooperative_groups.config.h); bare cooperative_groups.h
+        # stays covered via the exact ".h" case.
+        for inc_prefix, inc_replacement in include_prefixes.items():
+            if '/' in inc_prefix:
+                if new_path.startswith(inc_prefix):
+                    new_path = inc_replacement + new_path[len(inc_prefix):]
+            else:
+                stem_len = len(inc_prefix)
+                rest = new_path[stem_len:]
+                if (
+                    new_path[:stem_len] == inc_prefix
+                    and (rest == '' or rest[0] == '/' or rest == '.h')
+                ):
+                    new_path = inc_replacement + rest
+
+        if new_path != path:
+            parts.append(source[last_end:start])
+            parts.append(source[start] + new_path + source[end - 1])
+            last_end = end
+    parts.append(source[last_end:])
+    return "".join(parts)
 
 
 # ── Preprocessor (per-file) ───────────────────────────────────────────
 
-def _ppu_repl(match):
+def _ppu_repl(match, identifier_map):
     """Regex replacement callback."""
     word = match.group(1)
     if word in _CUSTOM_SPECIAL_MAP:
         return _CUSTOM_SPECIAL_MAP[word]
-    return _PPU_MAP.get(word, word)
+    return identifier_map.get(word, _PPU_MAP.get(word, word))
+
+
+def _masked_replace(source, regex, repl, mask_includes=False):
+    """Replace *regex* matches in *source*, skipping comments, string
+    literals and (optionally) include paths."""
+    masked = _mask_comments_and_strings(source, mask_includes=mask_includes)
+    parts = []
+    last = 0
+    for m in regex.finditer(source):
+        if masked[m.start()] == "x":
+            continue
+        parts.append(source[last:m.start()])
+        parts.append(repl(m))
+        last = m.end()
+    parts.append(source[last:])
+    return "".join(parts)
+
+
+_NS_RE_CACHE: Dict[tuple, re.Pattern] = {}
+
+_NS_WS = " \t\r\n\x0b\x0c"
+# Tokens that may close a function / lambda declarator before `->`.
+_NS_TRAILING_RETURN_END = (')', 'const', 'volatile', 'noexcept', 'mutable',
+                           'constexpr', 'consteval', '&')
+_NS_IDENT = re.compile(r"[A-Za-z_]\w*")
+# Keywords after which a following ::name is still the global scope;
+# any other identifier there means a nested qualification (foo ::name).
+_NS_GLOBAL_KEYWORDS = {
+    "using", "namespace", "typename", "template", "friend", "typedef",
+    "return", "case", "new", "delete", "throw", "else", "do",
+    "co_await", "co_return", "co_yield", "sizeof", "alignof", "typeid",
+    "decltype", "noexcept", "operator",
+    # Declaration specifiers and type keywords.
+    "const", "constexpr", "static", "extern", "inline", "virtual",
+    "explicit", "mutable", "volatile", "unsigned", "signed", "long",
+    "short", "auto", "void", "bool", "char", "int", "float", "double",
+    "class", "struct", "union", "enum", "public", "private", "protected",
+    # CUDA function/memory-space specifiers also head declarations.
+    "__device__", "__host__", "__global__", "__shared__", "__constant__",
+    "__managed__", "__grid_constant__",
+    # Other function/storage-class specifiers.
+    "__forceinline__", "__inline__", "__noinline__",
+    "thread_local", "register", "consteval", "constinit",
+}
+# ')' before ::name: statement conditions (if/for/while/switch) and casts
+# open the global scope; only decltype(x)/typeof(x) stay nested (above).
+
+
+def _namespace_regex(ns_map):
+    """Regex matching bare namespace words (thrust::x, namespace thrust)
+    or globally qualified ones (::thrust::x).  Lookbehinds keep sail::*
+    and foo::cub untouched while still allowing case 1:thrust::x
+    (single ':') and keyword::word (return::cub, namespace::thrust);
+    '/' stays allowed: include paths are masked by this pass.  Real
+    namespace references are decided in _namespace_repl_factory."""
+    key = tuple(sorted(ns_map))
+    regex = _NS_RE_CACHE.get(key)
+    if regex is None:
+        alt = "|".join(re.escape(k) for k in key)
+        regex = re.compile(
+            r"(?<![\w.])(?<!::)(" + alt + r")(?![\w])"
+            r"|::(" + alt + r")(?![\w])"
+        )
+        _NS_RE_CACHE[key] = regex
+    return regex
+
+
+def _ns_next_token(source, pos):
+    """First significant token at/after *pos* ('::' or one word/char)."""
+    i, n = pos, len(source)
+    while i < n:
+        c = source[i]
+        if c in _NS_WS:
+            i += 1
+        elif c == '/' and i + 1 < n and source[i + 1] == '/':
+            while True:
+                j = source.find('\n', i)
+                if j == -1:
+                    i = n
+                    break
+                k = j - 1
+                if k >= 0 and source[k] == '\r':
+                    k -= 1
+                i = j + 1
+                if k < 0 or source[k] != '\\':
+                    break
+                # Backslash splice: the comment continues on the next line.
+        elif c == '/' and i + 1 < n and source[i + 1] == '*':
+            j = source.find('*/', i + 2)
+            i = n if j == -1 else j + 2
+        else:
+            break
+    if i >= n:
+        return None
+    if source[i:i + 2] == '::':
+        return '::'
+    m = _NS_IDENT.match(source, i)
+    return m.group(0) if m else source[i]
+
+
+_NS_LINE_STRIP = " \t\x0b\x0c"
+
+
+def _ns_crossed_directive(source, newline_pos):
+    """True when the line entered by crossing the '\n' at *newline_pos* is
+    a directive (directives are scan boundaries)."""
+    line_start = source.rfind('\n', 0, newline_pos) + 1
+    return source[line_start:newline_pos].lstrip(_NS_LINE_STRIP).startswith('#')
+
+
+def _ns_prev_line_spliced(source, seg_start):
+    """True when the physical line ending right before *seg_start* is
+    backslash-continued."""
+    end = seg_start - 1
+    if end < 0:
+        return False
+    start = source.rfind('\n', 0, end) + 1
+    j = end - 1
+    while j > start and source[j] == '\r':
+        j -= 1
+    return j > start and source[j] == '\\'
+
+
+def _ns_line_comment_start(source, start, end):
+    """Index of the // starting a comment in [start, end), or -1; // inside
+    string/char literals does not count."""
+    i = start
+    quote = ''
+    while i < end:
+        c = source[i]
+        if quote:
+            if c == '\\':
+                i += 2
+                continue
+            if c == quote:
+                quote = ''
+        elif c in ('"', "'"):
+            if (c == "'" and i > start and source[i - 1].isalnum()
+                    and i + 1 < end and source[i + 1].isalnum()):
+                i += 1  # digit separator
+                continue
+            quote = c
+        elif c == '/' and i + 1 < end and source[i + 1] == '/':
+            return i
+        i += 1
+    return -1
+
+
+def _ns_prev_token(source, pos):
+    """(token, start) of the last significant token before *pos*, or
+    (None, 0) at start of file.  Skips whitespace and comments (directive
+    lines are scan boundaries, backslash splices are followed)."""
+    i = pos
+    while i > 0:
+        c = source[i - 1]
+        if c in _NS_WS:
+            spliced = c == '\n' and _ns_prev_line_spliced(source, i)
+            if spliced:
+                i -= 1
+            i -= 1
+            if c == '\n' and not spliced and _ns_crossed_directive(source, i):
+                return None, 0
+        elif i >= 2 and source[i - 2:i] == '*/':
+            j = source.rfind('/*', 0, i - 2)
+            i = 0 if j == -1 else j
+        else:
+            line_start = source.rfind('\n', 0, i) + 1
+            seg_start = line_start
+            while seg_start > 0 and _ns_prev_line_spliced(source, seg_start):
+                seg_start = source.rfind('\n', 0, seg_start - 1) + 1
+            k = _ns_line_comment_start(source, seg_start, i)
+            if k != -1:
+                i = k  # comment runs to end of the logical line
+                continue
+            break
+    if i <= 0:
+        return None, 0
+    j = i - 1
+    if not (source[j].isalnum() or source[j] == '_'):
+        return source[j], j
+    while j >= 0 and (source[j].isalnum() or source[j] == '_'):
+        j -= 1
+    return source[j + 1:i], j + 1
+
+
+def _ns_paren_owner(scan_source, close_pos, source):
+    """Token before the '(' matching the ')' at *close_pos*, or None
+    (depth matching on the mask, token read from the original)."""
+    depth = 0
+    i = close_pos
+    while i >= 0:
+        c = scan_source[i]
+        if c == ')':
+            depth += 1
+        elif c == '(':
+            depth -= 1
+            if depth == 0:
+                tok, _ = _ns_prev_token(source, i)
+                return tok
+        i -= 1
+    return None
+
+
+def _ns_is_nested_before(scan_source, source, prev, prev_start):
+    """True when *prev* makes a following ::name a nested qualification."""
+    if prev == '>':
+        return not (prev_start > 0 and source[prev_start - 1] == '-')  # -> vs T>
+    if prev == ')':
+        # decltype(x)::/typeof(x):: stay nested; casts and conditions do not.
+        return _ns_paren_owner(scan_source, prev_start, source) in ("decltype", "typeof")
+    if prev == ']':
+        return True
+    return bool(_NS_IDENT.fullmatch(prev or '')) and prev not in _NS_GLOBAL_KEYWORDS
+
+
+def _namespace_repl_factory(ns_map, source):
+    # Equal-length mask for paren-owner scans: brackets inside comments
+    # and string literals must not affect nesting depth.
+    scan_source = _mask_comments_and_strings(source, mask_string_contents=True)
+
+    def _repl(match):
+        if match.group(2) is not None:
+            # ::word: keep only the global scope.  foo ::word / foo<T>::word
+            # are nested qualifications (leading :: belongs to the left
+            # operand), so require a non-identifier (or keyword) before ::.
+            prev, prev_start = _ns_prev_token(source, match.start())
+            if prev is not None and _ns_is_nested_before(scan_source, source, prev, prev_start):
+                # #define NAME ::cub::x: macro replacement list, global scope.
+                before, _ = _ns_prev_token(source, prev_start)
+                if not (_NS_IDENT.fullmatch(prev) and before == 'define'):
+                    return match.group(0)
+            # A bare namespace is not a value: rewrite only a
+            # qualification or an alias / using-namespace RHS, not a
+            # same-named global variable.
+            word = match.group(2)
+            nxt = _ns_next_token(source, match.end())
+            if nxt == '::':
+                return "::" + ns_map[word]
+            if prev == 'namespace' and nxt == ';':
+                return "::" + ns_map[word]      # using namespace ::cub;
+            if prev == '=':
+                name, name_start = _ns_prev_token(source, prev_start)
+                kw, _ = (
+                    _ns_prev_token(source, name_start) if name else (None, 0)
+                )
+                if name and _NS_IDENT.fullmatch(name) and kw == 'namespace':
+                    return "::" + ns_map[word]  # namespace NAME = ::word;
+            return match.group(0)
+        # Bare word: rewrite only real namespace usages so variable names
+        # (int thrust), alias declarators (namespace cub = hipcub) and
+        # namespace definitions survive, while thrust::x, using directives
+        # and alias right-hand sides still migrate.
+        word = match.group(1)
+        nxt = _ns_next_token(source, match.end())
+        prev, prev_start = _ns_prev_token(source, match.start())
+        if (
+            prev == ':'
+            and prev_start > 0
+            and source[prev_start - 1] == ':'
+        ):
+            # word sits right of a (possibly spaced) '::'
+            before, before_start = _ns_prev_token(source, prev_start - 1)
+            if nxt == '::':
+                # nested when qualified from the left (foo:: word,
+                # sail:: thrust), global when the '::' opens the scope.
+                if before is not None and _ns_is_nested_before(
+                        scan_source, source, before, before_start):
+                    return match.group(0)
+                return ns_map[word]
+            # `namespace NAME = :: word;` and `using namespace :: word;`
+            # resolve through the scope operator.
+            if before in ('=', 'namespace'):
+                prev, prev_start = before, before_start
+        if prev == '.' or (
+                prev == '>' and prev_start > 0 and source[prev_start - 1] == '-'):
+            # p->cub::run(): member access, not a namespace; `) -> cub::x`
+            # is a trailing return type.
+            if prev == '>':
+                arrow_arg, _ = _ns_prev_token(source, prev_start - 1)
+                if arrow_arg in _NS_TRAILING_RETURN_END:
+                    return ns_map[word] if nxt == '::' else match.group(0)
+            return match.group(0)
+        if nxt == '::':
+            return ns_map[word]
+        if prev == 'namespace' and nxt == ';':
+            return ns_map[word]      # using namespace cub;
+        if prev == '=':
+            # namespace NAME = word; (alias right-hand side)
+            name, name_start = _ns_prev_token(source, prev_start)
+            kw, _ = _ns_prev_token(source, name_start) if name else (None, 0)
+            if name and _NS_IDENT.fullmatch(name) and kw == 'namespace':
+                return ns_map[word]
+        return match.group(0)
+    return _repl
+
+
+def _rewrite_namespaces(source, ppu_sdk_version):
+    """Apply the SDK-versioned namespace migrations (thrust -> sail::thrust)."""
+    ns_map = _get_versioned_mappings("namespace", ppu_sdk_version)
+    if not ns_map:
+        return source
+    return _masked_replace(
+        source, _namespace_regex(ns_map), _namespace_repl_factory(ns_map, source),
+        mask_includes=True,
+    )
 
 
 def preprocessor(
@@ -799,8 +1259,11 @@ def preprocessor(
     inject_compat_include: bool = False,
     inject_compat_include_ignores: Iterable[str] = (),
     compat_include_line: str = COMPAT_WRAPPER_INCLUDE_LINE,
+    ppu_sdk_version=None,
 ) -> SailifyResult:
     """Process a single CUDA source file and write the PPU equivalent.
+
+    An omitted *ppu_sdk_version* disables version-conditional mappings.
 
     With *inject_compat_include*, header files (.h/.hpp/.cuh) additionally get
     the compat wrapper include (*compat_include_line*) prepended.
@@ -840,36 +1303,52 @@ def preprocessor(
         )
 
     # 1b. Apply include-specific path rewrites BEFORE the trie step
-    output_source = _rewrite_include_directives(output_source)
+    output_source = _rewrite_include_directives(output_source, ppu_sdk_version)
 
     # 2. Apply main CUDA→PPU mappings via the pre-compiled trie regex
+    identifier_map = _get_versioned_mappings("identifier", ppu_sdk_version)
     _masked = _mask_comments_and_strings(output_source)
+    _masked_identifiers = None
 
     _new_parts = []
     _last_end = 0
     for _m in _RE_PPU_PREPROCESSOR.finditer(output_source):
-        if _masked[_m.start()] == 'x':
+        if _m.group(1) in identifier_map:
+            if _masked_identifiers is None:
+                _masked_identifiers = _mask_comments_and_strings(output_source, mask_includes=True)
+            if _masked_identifiers[_m.start()] == 'x':
+                continue
+        elif _masked[_m.start()] == 'x':
             continue
         _new_parts.append(output_source[_last_end:_m.start()])
-        _new_parts.append(_ppu_repl(_m))
+        _new_parts.append(_ppu_repl(_m, identifier_map))
         _last_end = _m.end()
     _new_parts.append(output_source[_last_end:])
     output_source = "".join(_new_parts)
 
-    # 2b. Apply the SDK >= 2.2 identifier group (enabled when the detected
-    # SDK version is 2.2+)
-    if _SDK22_MAP and _SDK22_RE is not None:
-        _masked22 = _mask_comments_and_strings(output_source)
-        _new_parts = []
-        _last_end = 0
-        for _m in _SDK22_RE.finditer(output_source):
-            if _masked22[_m.start()] == 'x':
-                continue
-            _new_parts.append(output_source[_last_end:_m.start()])
-            _new_parts.append(_SDK22_MAP.get(_m.group(1), _m.group(1)))
-            _last_end = _m.end()
-        _new_parts.append(output_source[_last_end:])
-        output_source = "".join(_new_parts)
+    # 2b. SDK-versioned identifier-prefix families (SANITIZER_CBID_*).
+    # Single alternation, longest prefix first so shorter ones cannot
+    # shadow longer ones; includes are masked (sailify renames headers
+    # itself, never project files).
+    identifier_prefixes = _get_versioned_mappings(
+        "identifier_prefix", ppu_sdk_version)
+    if identifier_prefixes:
+        _sorted_prefixes = sorted(identifier_prefixes, key=len, reverse=True)
+        _prefix_regex = re.compile(
+            r"(?<!\w)("
+            + "|".join(re.escape(_p) for _p in _sorted_prefixes)
+            # \w keeps whole-token boundaries; also allow token pasting
+            # (SANITIZER_CBID_##domain, spaces allowed around ##).
+            + r")(?=\w|[ \t]*##)")
+        output_source = _masked_replace(
+            output_source,
+            _prefix_regex,
+            lambda m: identifier_prefixes[m.group(1)],
+            mask_includes=True,
+        )
+
+    # 2c. SDK-versioned namespace migrations (thrust -> sail::thrust).
+    output_source = _rewrite_namespaces(output_source, ppu_sdk_version)
 
     for _pat, _repl in _EXTRA_MAPPING_LISTS:
         output_source = output_source.replace(_pat, _repl)
@@ -976,12 +1455,17 @@ def sailify(
     extra_mapping: str = "",
     verbose: bool = False,
     ppu_sdk_version: tuple = None,
+    stub_probe: bool = True,
 ) -> dict:
     """Convert CUDA code to PPU code in the given project directory.
 
     *ppu_sdk_version* — explicit (major, minor[, patch]) PPU SDK tuple for
     the version-conditional fixups.  When None it is auto-detected from the
     environment (see ppu_sdk_version.detect_ppu_sdk_version).
+
+    *stub_probe* — when True (default), stub only APIs the installed SDK
+    does not export (see unsupported_stubs.probe); when False, emit every
+    unsupported_apis.json entry with its version gate.
 
     *inject_compat_include* — prepend the compat wrapper include to every
     converted header (.h/.hpp/.cuh).  The path segment follows the name of
@@ -1045,7 +1529,6 @@ def sailify(
 
         if ppu_sdk_version is None:
             ppu_sdk_version = detect_ppu_sdk_version()
-        _maybe_enable_sdk_2_2_mappings(ppu_sdk_version)
         if install_ppu_compat:
             runtime_api_version = detect_runtime_api_version()
             _print_detected_versions(ppu_sdk_version, runtime_api_version)
@@ -1054,6 +1537,7 @@ def sailify(
                 version_config if version_config else None,
                 ppu_sdk_version=ppu_sdk_version,
                 runtime_api_version=runtime_api_version,
+                stub_probe=stub_probe,
             )
         elif inject_compat_include:
             log.warning(
@@ -1077,6 +1561,7 @@ def sailify(
                 inject_compat_include=inject_compat_include,
                 inject_compat_include_ignores=inject_compat_include_ignores or [],
                 compat_include_line=include_line,
+                ppu_sdk_version=ppu_sdk_version,
             )
             results[os.path.abspath(filepath)] = res
 
@@ -1091,15 +1576,15 @@ def sailify(
     return results
 
 
-def _ensure_ppu_compat(output_directory: str) -> None:
+def _ensure_ppu_compat(output_directory: str, stub_probe: bool = True) -> None:
     """(Re)generate .ppu_compat in output_directory with the detected PPU SDK version."""
     compat_dir = os.path.join(output_directory, ".ppu_compat")
     ppu_sdk_version = detect_ppu_sdk_version()
-    _maybe_enable_sdk_2_2_mappings(ppu_sdk_version)
     runtime_api_version = detect_runtime_api_version()
     _print_detected_versions(ppu_sdk_version, runtime_api_version)
     write_compat_wrapper_header(compat_dir, ppu_sdk_version=ppu_sdk_version,
-                                runtime_api_version=runtime_api_version)
+                                runtime_api_version=runtime_api_version,
+                                stub_probe=stub_probe)
 
 
 def sailify_extra_files(
@@ -1109,6 +1594,7 @@ def sailify_extra_files(
     install_ppu_compat: bool = True,
     inject_compat_include: bool = False,
     inject_compat_include_ignores: list = None,
+    stub_probe: bool = True,
 ) -> dict:
     """Sailify only the specified extra_files.
 
@@ -1116,9 +1602,9 @@ def sailify_extra_files(
     a dict mapping absolute input path -> SailifyResult.
     """
     output_directory = os.path.abspath(output_directory)
-    _maybe_enable_sdk_2_2_mappings(detect_ppu_sdk_version())
+    ppu_sdk_version = detect_ppu_sdk_version()
     if install_ppu_compat:
-        _ensure_ppu_compat(output_directory)
+        _ensure_ppu_compat(output_directory, stub_probe=stub_probe)
     stats: Dict[str, list] = {}
     results = {}
 
@@ -1134,6 +1620,7 @@ def sailify_extra_files(
             project_directory=output_directory,
             inject_compat_include=inject_compat_include,
             inject_compat_include_ignores=inject_compat_include_ignores or [],
+            ppu_sdk_version=ppu_sdk_version,
         )
         results[filepath] = res
 
@@ -1201,6 +1688,7 @@ def sailify_extra_files_recursive(
     install_ppu_compat: bool = True,
     inject_compat_include: bool = False,
     inject_compat_include_ignores: list = None,
+    stub_probe: bool = True,
 ) -> dict:
     """Sailify extra_files with recursive #include dependency discovery.
 
@@ -1225,9 +1713,9 @@ def sailify_extra_files_recursive(
         Dict mapping absolute input path -> SailifyResult.
     """
     output_directory = os.path.abspath(output_directory)
-    _maybe_enable_sdk_2_2_mappings(detect_ppu_sdk_version())
+    ppu_sdk_version = detect_ppu_sdk_version()
     if install_ppu_compat:
-        _ensure_ppu_compat(output_directory)
+        _ensure_ppu_compat(output_directory, stub_probe=stub_probe)
     _header_include_dirs = header_include_dirs or []
     stats: Dict[str, list] = {}
     results = {}
@@ -1263,6 +1751,7 @@ def sailify_extra_files_recursive(
             backup=backup,
             inject_compat_include=inject_compat_include,
             inject_compat_include_ignores=inject_compat_include_ignores or [],
+            ppu_sdk_version=ppu_sdk_version,
         )
         results[filepath] = res
         processed_count += 1

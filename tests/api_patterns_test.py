@@ -2,8 +2,12 @@ import argparse
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "lib"))
@@ -52,6 +56,18 @@ def test_pytorch_codegen_string_conversion():
         "auto s = getStreamFromExternalMasqueradingAsCUDA();",
         "std::string msg = \"CUDA driver error: \";",
     ]
+    from sailify.cuda_to_ppu_mappings import PPU_SDK_VERSION_MAPPINGS
+
+    for kind, _, mapping in PPU_SDK_VERSION_MAPPINGS:
+        if kind == "identifier":
+            for src in mapping:
+                if rx.match(src + ";") is None or src not in _PPU_MAP:
+                    failures.append(src + " missing entry in codegen map/trie")
+                # Versioned keys pass through below their threshold unless
+                # the base map already maps them (then the versioned
+                # lookup overrides it above the threshold).
+                if _PPU_MAP.get(src) == src:
+                    untouched.append(src + ";")
     for src in untouched:
         if sailify_str(src) != src:
             failures.append(src + " should stay untouched")
@@ -362,75 +378,936 @@ def test_sglang_aot_preprocessor_direct(tmp):
     return failures
 
 
-def test_sdk22_mapping_state_toggles_with_version():
+def test_sdk_version_mapping_registry():
+    import sailify.cuda_to_ppu_mappings as mappings
     import sailify.sailify_python as sp
 
     failures = []
-    try:
-        sp._maybe_enable_sdk_2_2_mappings((2, 2, 0))
-        if not sp._SDK22_MAP or sp._SDK22_RE is None:
-            failures.append("SDK 2.2 mappings not enabled for version (2, 2, 0)")
-        elif sp._SDK22_RE.search("__NV_THREAD_SCOPE_THREAD") is None:
-            failures.append("SDK 2.2 regex does not match a mapped identifier")
-
-        sp._maybe_enable_sdk_2_2_mappings((2, 1, 5))
-        if sp._SDK22_MAP or sp._SDK22_RE is not None:
-            failures.append("SDK 2.2 mappings not reset for version (2, 1, 5)")
-
-        sp._maybe_enable_sdk_2_2_mappings((2, 2, 0))
-        if not sp._SDK22_MAP or sp._SDK22_RE is None:
-            failures.append("SDK 2.2 mappings not re-enabled after reset")
-
-        sp._maybe_enable_sdk_2_2_mappings(None)
-        if sp._SDK22_MAP or sp._SDK22_RE is not None:
-            failures.append("SDK 2.2 mappings not reset for unknown version")
-    finally:
-        sp._maybe_enable_sdk_2_2_mappings(None)
+    groups = (
+        ("identifier", (2, 2, 0), mappings.PPU_SDK_2_2_IDENTIFIER_MAP),
+        ("identifier", (2, 2, 2), mappings.PPU_SDK_2_2_2_IDENTIFIER_MAP),
+        ("identifier", (2, 3, 0), mappings.PPU_SDK_2_3_IDENTIFIER_MAP),
+        ("identifier_prefix", (2, 3, 0), mappings.PPU_SDK_2_3_IDENTIFIER_PREFIX_MAP),
+        ("include", (2, 3, 0), mappings.PPU_SDK_2_3_RENAME_MAP),
+        ("include_prefix", (2, 3, 0), mappings.PPU_SDK_2_3_INCLUDE_PREFIX_MAP),
+        ("namespace", (2, 3, 0), mappings.PPU_SDK_2_3_NAMESPACE_MAP),
+    )
+    if mappings.PPU_SDK_VERSION_MAPPINGS != groups:
+        failures.append("SDK registry must contain the seven versioned mapping groups")
+    snapshots = [dict(mapping) for _, _, mapping in groups]
+    with patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)) as detect:
+        for version in _SDK_VERSIONS + _SDK_SWITCH_VERSIONS:
+            for kind in ("identifier", "identifier_prefix", "include",
+                         "include_prefix", "namespace"):
+                expected = {}
+                for group_kind, minimum, mapping in groups:
+                    if kind == group_kind and version is not None and version >= minimum:
+                        expected.update(mapping)
+                got = sp._get_versioned_mappings(kind, version)
+                if got != expected:
+                    failures.append("registry %s version=%r: %r != %r" %
+                                    (kind, version, got, expected))
+        if detect.called:
+            failures.append("mapping resolver called version detector")
+    if snapshots != [dict(mapping) for _, _, mapping in groups]:
+        failures.append("mapping resolution mutated registry data")
     return failures
 
 
-def test_sdk22_state_resolved_with_compat_disabled(tmp):
+_SDK222_ERF_MAP = {
+    "__nv_" + name: "__hg_" + name
+    for name in ("erf", "erff", "erfc", "erfcf", "erfinv", "erfinvf",
+                 "erfcinv", "erfcinvf", "erfcx", "erfcxf")
+}
+_SDK_VERSIONS = (None, (2, 1, 5), (2, 2, 0), (2, 2, 1),
+                 (2, 2, 2), (2, 2, 3), (2, 3, 0))
+_SDK_SWITCH_VERSIONS = ((2, 3, 0), (2, 1, 5), None, (2, 3, 0))
+_SDK_VERSIONED_SOURCE = (
+    '#include <vector_types.h>\n#include_next "sub/vector_types.h"\n'
+    '__NV_THREAD_SCOPE_SYSTEM; __nv_erff(x); __nv_atomic_add(p, 1, 0, 0);\n'
+)
+
+
+def _sdk_version_expected(version):
+    expected = _SDK_VERSIONED_SOURCE.replace("__nv_atomic_add", "__hg_atomic_add")
+    if version is not None and version >= (2, 2, 0):
+        expected = expected.replace("__NV_THREAD_SCOPE_SYSTEM", "__HG_THREAD_SCOPE_SYSTEM")
+    if version is not None and version >= (2, 2, 2):
+        expected = expected.replace("__nv_erff", "__hg_erff")
+    if version is not None and version >= (2, 3, 0):
+        # Root-level include only.
+        expected = expected.replace("#include <vector_types.h>",
+                                    "#include <hggc_vector_types.h>")
+    return expected
+
+
+def _sdk222_convert(sp, tmp, source, **version):
+    path = os.path.join(tmp, "sdk222_direct.cu")
+    with open(path, "w") as fh:
+        fh.write(source)
+    result = sp.preprocessor(
+        output_directory=tmp, filepath=path, all_files=[], stats={},
+        clean_ctx=None, show_progress=False, project_directory=tmp, **version,
+    )
+    if result.status != "ok":
+        raise RuntimeError("SDK 2.2.2 preprocessor status: " + str(result.status))
+    with open(result.ppuified_path) as fh:
+        return fh.read()
+
+
+def test_sdk222_erf_direct(tmp):
+    from sailify.cuda_to_ppu_mappings import PPU_SDK_2_2_2_IDENTIFIER_MAP
+    import sailify.sailify_python as sp
+
+    failures = []
+    if dict(PPU_SDK_2_2_2_IDENTIFIER_MAP) != _SDK222_ERF_MAP:
+        failures.append("SDK 2.2.2 erf mapping must contain exactly the ten names")
+    calls = " ".join(name + "(x);" for name in _SDK222_ERF_MAP) + "\n"
+    untouched = " ".join("prefix" + n + " " + n + "_suffix " + n + "2"
+                         for n in (*_SDK222_ERF_MAP, "__NV_THREAD_SCOPE_SYSTEM")) + "\n"
+    untouched += "__nv_sqrtf(x); __nv_fmaf(x, y, z); "
+    untouched += " ".join(n[5:] + "(x);" for n in _SDK222_ERF_MAP) + "\n"
+    source = _SDK_VERSIONED_SOURCE + calls + untouched
+    options_list = [{"ppu_sdk_version": v} for v in _SDK_VERSIONS + _SDK_SWITCH_VERSIONS]
+    # Omission after an enabled conversion must also leave every conditional group off.
+    for options in options_list + [{}]:
+        version = options.get("ppu_sdk_version")
+        enabled = version is not None and version >= (2, 2, 2)
+        expected = _sdk_version_expected(version)
+        expected += (calls.replace("__nv_", "__hg_") if enabled else calls) + untouched
+        with patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)) as detect:
+            got = _sdk222_convert(sp, tmp, source, **options)
+            again = _sdk222_convert(sp, tmp, got, **options)
+        label = "options=%r" % options
+        if got != expected or again != got:
+            failures.append(label + ": versioned names/includes/boundaries/idempotence mismatch")
+        if detect.called:
+            failures.append(label + ": direct preprocessor called version detector")
+    return failures
+
+
+def test_conditional_identifier_include_mask(tmp):
+    from sailify.cuda_to_ppu_mappings import PPU_SDK_2_2_IDENTIFIER_MAP
+    import sailify.sailify_python as sp
+
+    protected = (
+        '#include "__nv_erf.h"\n#include <__nv_erff.h>\n'
+        '#include_next "__nv_erfc.h"\n#include_next <__nv_erfcf.h>\n'
+        ' \t# include "__nv_erfinv.h"\n'
+        '# include_next <__nv_erfinvf.h>\n'
+        '#include"detail/__nv_erfcinv.h"\n'
+        '#include_next<detail/__nv_erfcinvf.h>\n'
+        '#include "detail//__nv_erfcx.h"\n'
+        '#include <detail/__nv_erfcxf.h>\n'
+        "'__nv_erff'; '\\''; // __nv_erfc(x)\n/* __nv_erfinv(x) */\n"
+    )
+    mapped = (
+        'const char* normal = "__nv_erff(x)";\n'
+        'const char* raw = R"tag(\n#include "__nv_erfcf.h"\n__nv_erfcf(x))tag";\n'
+        '#define APPLY(x) \\\n (__nv_erfinvf(x) + cudaMalloc(&p, n))\n'
+        '__nv_erf(x);\n'
+    )
+    for name in PPU_SDK_2_2_IDENTIFIER_MAP:
+        protected += '#include "%s.h"\n# include_next<detail/%s.h>\n' % (name, name)
+    protected += "'__NV_THREAD_SCOPE_THREAD'; // __NV_THREAD_SCOPE_BLOCK\n"
+    protected += "/* __NV_THREAD_SCOPE_CLUSTER */\n"
+    mapped += 'const char* scope = "__NV_THREAD_SCOPE_SYSTEM";\n'
+    mapped += '#define SCOPE __NV_THREAD_SCOPE_DEVICE\n'
+    failures = []
+    for version in _SDK_VERSIONS:
+        expected = mapped.replace("cudaMalloc", "hggcMalloc")
+        if version is not None and version >= (2, 2, 0):
+            expected = expected.replace("__NV_THREAD_SCOPE_", "__HG_THREAD_SCOPE_")
+        if version is not None and version >= (2, 2, 2):
+            expected = expected.replace("__nv_", "__hg_")
+        got = _sdk222_convert(sp, tmp, protected + mapped, ppu_sdk_version=version)
+        if got != protected + expected:
+            failures.append("SDK %r: conditional include/comment/char shielding or string/macro mapping mismatch" %
+                            (version,))
+    return failures
+
+
+def test_sdk222_erf_entry_points(tmp):
+    import sailify.sailify_python as sp
+
+    failures = []
+    calls = " ".join(n + "(x);" for n in _SDK222_ERF_MAP) + "\n"
+    body = _SDK_VERSIONED_SOURCE + calls
+    for route in ("project", "extra_files", "recursive", "explicit_project"):
+        for idx, version in enumerate(_SDK_VERSIONS):
+            root = os.path.join(tmp, "sdk222_%s_%d" % (route, idx))
+            os.makedirs(root, exist_ok=True)
+            kernel, header = [os.path.join(root, n) for n in ("kernel.cu", "detail.cuh")]
+            sources = {kernel: '#include "detail.cuh"\n' + body, header: body}
+            for path, text in sources.items():
+                with open(path, "w") as fh:
+                    fh.write(text)
+            enabled = version is not None and version >= (2, 2, 2)
+            explicit = route == "explicit_project" and version is not None
+            detected = ((2, 1, 5) if enabled else (2, 3, 0)) if explicit else version
+            with patch.object(sp, "detect_ppu_sdk_version", return_value=detected) as detect:
+                if route in ("project", "explicit_project"):
+                    options = {"ppu_sdk_version": version} if route == "explicit_project" else {}
+                    results = sp.sailify(root, install_ppu_compat=False, **options)
+                elif route == "extra_files":
+                    results = sp.sailify_extra_files(root, [kernel, header], install_ppu_compat=False)
+                else:
+                    results = sp.sailify_extra_files_recursive(root, [kernel], install_ppu_compat=False)
+            if detect.called == explicit:
+                failures.append("%s version=%r: detection did not respect explicit/default version" %
+                                (route, version))
+            expected_body = _sdk_version_expected(version)
+            expected_body += calls.replace("__nv_", "__hg_") if enabled else calls
+            for path, text in sources.items():
+                label = "%s version=%r %s" % (route, version, os.path.basename(path))
+                if path not in results or results[path].status != "ok":
+                    failures.append(label + ": missing/failed conversion (including header closure)")
+                    continue
+                with open(results[path].ppuified_path) as fh:
+                    got = fh.read()
+                expected = text.replace(body, expected_body)
+                if got != expected:
+                    failures.append(label + ": selected SDK version not respected")
+    return failures
+
+
+_SDK23_RENAME_CASES = [
+    ("#include <channel_descriptor.h>", "#include <hggc_channel_descriptor.h>"),
+    ("#include <driver_functions.h>", "#include <hggc_driver_functions.h>"),
+    ("#include <driver_types.h>", "#include <hggc_driver_types.h>"),
+    ("#include <host_defines.h>", "#include <hggc_host_defines.h>"),
+    ("#include <vector_functions.h>", "#include <hggc_vector_functions.h>"),
+    ("#include <vector_functions.hpp>", "#include <hggc_vector_functions.hpp>"),
+    ("#include <vector_types.h>", "#include <hggc_vector_types.h>"),
+    ('#include "texture_types.h"', '#include "hggc_texture_types.h"'),
+    ('#include <cuda_texture_types.h>', '#include <hggc_texture_types.hpp>'),
+    ('#include <cuda_channel_descriptor.h>', '#include <hggc_channel_descriptor.h>'),
+    ('#include <cuda_vector_types.h>', '#include <hggc_vector_types.h>'),
+    ('#include <cuda_surface_types.h>', '#include <hggc_surface_types.h>'),
+    # Root-header renames stay root-level.
+    ('#include "sub/vector_types.h"', '#include "sub/vector_types.h"'),
+    ('#include "myproject/sanitizer.h"', '#include "myproject/sanitizer.h"'),
+    ("#include <cuda_runtime.h>", "#include <hggc_runtime.h>"),
+    ("#include<vector_types.h>", "#include<hggc_vector_types.h>"),
+    ('#include"host_defines.h"', '#include"hggc_host_defines.h"'),
+    ("# include <vector_types.h>", "# include <hggc_vector_types.h>"),
+    ("#include_next <vector_types.h>", "#include_next <hggc_vector_types.h>"),
+    ('#include_next "cuda_runtime.h"', '#include_next "hggc_runtime.h"'),
+]
+
+
+def test_sdk23_include_version_matrix():
+    import sailify.sailify_python as sp
+
+    failures = []
+    versions = _SDK_VERSIONS + ((2, 2, 9), (2, 3, 1)) + _SDK_SWITCH_VERSIONS
+    with patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)) as detect:
+        for version in versions:
+            for src, renamed in _SDK23_RENAME_CASES:
+                expected = (renamed if version is not None and version >= (2, 3, 0)
+                            else src.replace("cuda_runtime.h", "hggc_runtime.h"))
+                got = sp._rewrite_include_directives(src, ppu_sdk_version=version)
+                if got != expected:
+                    failures.append("SDK %r include %r -> %r, expected %r" %
+                                    (version, src, got, expected))
+        for src, _ in _SDK23_RENAME_CASES:
+            if sp._rewrite_include_directives(src) != src.replace("cuda_runtime.h", "hggc_runtime.h"):
+                failures.append("omitted SDK version activated conditional include rename: " + src)
+        if detect.called:
+            failures.append("include rewrite helper called version detector")
+    return failures
+
+
+_SDK23_SAIL_INCLUDE_CASES = [
+    ("#include <thrust/copy.h>", "#include <sail/thrust/copy.h>"),
+    ("#include <thrust/system/cuda/execution_policy.h>",
+     "#include <sail/thrust/system/hggc/execution_policy.h>"),
+    ("#include <cub/cub.cuh>", "#include <sail/cub/cub.cuh>"),
+    ("#include <cooperative_groups.h>", "#include <sail/cooperative_groups.h>"),
+    ('#include "cooperative_groups.h"', '#include "sail/cooperative_groups.h"'),
+    ("#include<cooperative_groups.h>", "#include<sail/cooperative_groups.h>"),
+    ("#include <cooperative_groups/cooperative_groups.h>",
+     "#include <sail/cooperative_groups/cooperative_groups.h>"),
+    ("#include <cooperative_groups/memory_pool.h>",
+     "#include <sail/cooperative_groups/memory_pool.h>"),
+    ("#if __has_include(<cooperative_groups.h>)",
+     "#if __has_include(<sail/cooperative_groups.h>)"),
+    ("#include <sanitizer.h>", "#include <hggc_sanitizer.h>"),
+    ("#include <sanitizer_result.h>", "#include <hggc_sanitizer_result.h>"),
+    ("#include <sanitizer_callbacks.h>", "#include <hggc_sanitizer_callbacks.h>"),
+    ("#include <surface_types.h>", "#include <hggc_surface_types.h>"),
+    ('#include "thrust/device_ptr.h"', '#include "sail/thrust/device_ptr.h"'),
+    # Unrelated paths that merely contain the markers stay untouched.
+    ('#include "mydir/thrust/helper.h"', '#include "mydir/thrust/helper.h"'),
+    ("#include <thrustxyz/foo.h>", "#include <thrustxyz/foo.h>"),
+    ('#include "cooperative_groups.config.h"', '#include "cooperative_groups.config.h"'),
+    ('#include "SANITIZER_CBID_helpers.h"', '#include "SANITIZER_CBID_helpers.h"'),
+    # Directives in comments stay as-is; string bodies are rewritten.
+    ("/*\n#include <thrust/copy.h>\n*/", "/*\n#include <thrust/copy.h>\n*/"),
+    ("/*\n#include \"thrust/copy.h\"\n*/", "/*\n#include \"thrust/copy.h\"\n*/"),
+    ('const char* s = R"x(\n#include <cub/cub.cuh>\n)x";',
+     'const char* s = R"x(\n#include <sail/cub/cub.cuh>\n)x";'),
+    # A path starting with the mask marker char is still a real path.
+    ("#include <x/cuda_runtime.h>", "#include <x/hggc_runtime.h>"),
+    ("/*\n#include <x/cuda_runtime.h>\n*/", "/*\n#include <x/cuda_runtime.h>\n*/"),
+]
+
+_SDK23_SAIL_SOURCE = (
+    "#include <thrust/copy.h>\n"
+    "#include <cub/cub.cuh>\n"
+    "#include <cooperative_groups.h>\n"
+    "#include <cuda_bf16.h>\n"
+    "#include <sanitizer_result.h>\n"
+    "using namespace thrust;\n"
+    "namespace cg = cooperative_groups;\n"
+    "namespace cub = hipcub;\n"
+    "namespace cub2 = cub;\n"
+    "int thrust = 1;\n"
+    "thrust::device_vector<int> v;\n"
+    "cub::DeviceRadixSort::SortKeys(d_temp, sz, k_in, k_out, n);\n"
+    "::cub::DoubleBuffer<int> db(k_in, k_out);\n"
+    "foo::cub::x m;\n"
+    "foo ::cub::y spaced;\n"
+    "foo<T>::cub::z tmpl;\n"
+    "return ::cub::reduce(a, b);\n"
+    "const ::thrust::device_vector<int>& cv;\n"
+    "if (ok) ::cub::run();\n"
+    "auto af() -> ::thrust::device_vector<int>;\n"
+    "decltype(x)::cub::w dn;\n"
+    "foo:: cub::X sp;\n"
+    "sail:: thrust::device_vector<int> sv;\n"
+    "namespace cg2 = :: cooperative_groups;\n"
+    "x = :: cub::y;\n"
+    "int n = ::thrust;\n"
+    "namespace alias2 = ::cub;\n"
+    "using namespace ::cooperative_groups;\n"
+    "return /* explanation */thrust::reduce(a, b);\n"
+    "y = x / thrust::reduce(a, b);\n"
+    "int ik = SANITIZER_INSTRUCTION_CUDA_BARRIER;\n"
+    "int ika = SANITIZER_INSTRUCTION_CUDA_BARRIER_ATTEMPT;\n"
+    "SanitizerCallbackCudaBarrier cbf;\n"
+    "Sanitizer_CudaBarrierInstructionKind bk;\n"
+    "#define CBID(domain, name) SANITIZER_CBID_##domain##_API_##name\n"
+    "float f = __bfloat162float(bf);\n"
+    "__mbarrier_init(&mbar, 1);\n"
+    "__pipeline_commit();\n"
+    "sanitizerSubscribe(&sub, &cb, 0);\n"
+    "sanitizerGetCudaBarrierCount(NULL);\n"
+    "SanitizerResult r = SANITIZER_SUCCESS;\n"
+    "int cb = SANITIZER_CBID_DRIVER_API_cuLaunchKernel;\n"
+    "int px = SANITIZER_CBID_DRIVER_API_cuCompilePtx;\n"
+    "int ra = SANITIZER_CBID_RUNTIME_API_cudaMemcpyAsync;\n"
+    "SANITIZER_CBID_DRIVER_API cbt;\n"
+    "using namespace::thrust;\n"
+    "int gm() { return::cub::min(1, 2); }\n"
+    "void hm() { if (f(\")\")) ::cub::run(); }\n"
+    "int am = SANITIZER_INSTRUCTION_DEVICE_ALIGNED_MALLOC;\n"
+    "SanitizerResult ro = SANITIZER_ERROR_MAX_LIMIT_REACHED;\n"
+    "Sanitizer_FunctionLoadedStatus fs = SANITIZER_FUNCTION_NOT_LOADED;\n"
+    "int mf = SANITIZER_MEMORY_DEVICE_FLAG_READ;\n"
+    "Sanitizer_CacheControlInstructionKind cc = SANITIZER_CACHE_CONTROL_L1_PREFETCH;\n"
+    "int wf = SANITIZER_WARPGROUP_MMA_ASYNC_FLAG_COMMIT_GROUP;\n"
+    "Sanitizer_CallbackDomain dom = SANITIZER_CB_DOMAIN_LAUNCH;\n"
+    "mtgp32_init_by_str(s, p, k);\n"
+    "case 1:thrust::fill(v, 0);\n"
+    "x = c ? a :thrust::min(a, b);\n"
+    "#error this can't happen\n"
+    "#include <sanitizer_callbacks.h>\n"
+    "int dk = 1'000;\n"
+    "int ap_v = THRUST_VERSION + CUB_VERSION + THRUST_CPP_DIALECT + CUB_CPP_DIALECT;\n"
+    "CUB_NAMESPACE_BEGIN\nstruct ap_pod { int v; };\nCUB_NAMESPACE_END\n"
+    "void ap_dbg() { CubDebug(\"d\"); CubDebugExit(); _CubLog(\"l\"); }\n"
+    "int ap_cf = CUB_DEBUG_LOG + CUB_DEBUG_SYNC + CUB_DEBUG_ALL + CUB_STDERR"
+    " + CUB_RDC_ENABLED + CUB_RUNTIME_FUNCTION;\n"
+    "int ap_tf = THRUST_HOST_FUNCTION + THRUST_DEVICE_FUNCTION"
+    " + THRUST_RUNTIME_FUNCTION + THRUST_FUNCTION"
+    " + THRUST_PREVENT_MACRO_SUBSTITUTION + THRUST_DEBUG_SYNC_FLAG"
+    " + THRUST_RDC_ENABLED;\n"
+    "#ifdef THRUST_WRAPPED_NAMESPACE\nint ap_w1 = THRUST_CUB_WRAPPED_NAMESPACE;\n#endif\n"
+    "#ifdef CUB_WRAPPED_NAMESPACE\nint ap_w2 = CUB_WRAPPED_NAMESPACE;\n#endif\n"
+    "const char* ap_sys = __THRUST_HOST_SYSTEM_ROOT __THRUST_DEVICE_SYSTEM_ROOT"
+    " __THRUST_HOST_SYSTEM_NAMESPACE __THRUST_DEVICE_SYSTEM_NAMESPACE;\n"
+    "using ap_tq = THRUST_NS_QUALIFIER device_vector;\n"
+    "using ap_cq = CUB_NS_QUALIFIER Min;\n"
+    "SanitizerCallbackBulkCopyGlobalToShared ap_cb1 = nullptr;\n"
+    "SanitizerCallbackBulkCopySharedToGlobal ap_cb2 = nullptr;\n"
+    "__device__ ::thrust::pair<int,int> ap_es1();\n"
+    "__shared__ ::cub::BlockReduce<float,128>::TempStorage ap_es2;\n"
+    "#include <stdio.h>\n"
+    "::thrust::device_vector<int> ap_db1;\n"
+    "#ifdef USE_THRUST\n::cub::run ap_db2();\n#endif\n"
+    "void ap_cast() { (void)::cub::run(); return (void)::thrust::y(); }\n"
+    "int ap_sep = 1'000; ::thrust::sort(a, b);\n"
+    "__device__ __forceinline__ ::cub::KeyValuePair<int,float> ap_fl();\n"
+    "thread_local ::thrust::device_vector<int> ap_tl;\n"
+    "p->cub::run();\n"
+    "auto ap_tr = [](int x) -> thrust::tuple<int, int> { return {}; };\n"
+    "auto ap_tr2() -> ::cub::X;\n"
+    "auto ap_tr3() noexcept -> cub::X;\n"
+    "auto ap_tr4 = [](int x) mutable -> thrust::tuple<int, int> { x++; return {}; };\n"
+    "auto ap_tr5() const & -> cub::X;\n"
+    "auto ap_tr6 = [](int x) \\\n -> cub::X { return {}; };\n"
+    "#define AP_TR7 [](int x) \\\n -> thrust::tuple<int, int> { return {}; }\n"
+    'const char* ap_eq = "\\""; // ap note\n'
+    "::thrust::device_vector<int> ap_eqv;\n"
+    "decltype /* note */ (obj)::cub::X ap_dj1;\n"
+    "decltype // note\n(obj)::cub::X ap_dj2;\n"
+    "// ap disabled \\\nthrust::sort(ap_a, ap_b);\n"
+    "#define ap_VEC ::thrust::device_vector<float>\n"
+    "const char* ap_q = '\"'; // ap note\n"
+    "::thrust::device_vector<int> ap_qv;\n"
+    "// ap trailing \" quote\n"
+    "::thrust::device_vector<int> ap_uv;\n"
+    "// ap disabled \\\nstill ap comment\n"
+    "::thrust::device_vector<int> ap_sv;\n"
+    "p. cub::run();\n"
+    "p . /* base */ cub::run();\n"
+    "/* comment: thrust::foo __bfloat162float sanitizerSubscribe */\n"
+)
+
+_SDK23_SAIL_EXPECTED = (
+    "#include <sail/thrust/copy.h>\n"
+    "#include <sail/cub/cub.cuh>\n"
+    "#include <sail/cooperative_groups.h>\n"
+    "#include <hggc_bf16.h>\n"
+    "#include <hggc_sanitizer_result.h>\n"
+    "using namespace sail::thrust;\n"
+    "namespace cg = sail::cooperative_groups;\n"
+    "namespace cub = hipcub;\n"
+    "namespace cub2 = sail::cub;\n"
+    "int thrust = 1;\n"
+    "sail::thrust::device_vector<int> v;\n"
+    "sail::cub::DeviceRadixSort::SortKeys(d_temp, sz, k_in, k_out, n);\n"
+    "::sail::cub::DoubleBuffer<int> db(k_in, k_out);\n"
+    "foo::cub::x m;\n"
+    "foo ::cub::y spaced;\n"
+    "foo<T>::cub::z tmpl;\n"
+    "return ::sail::cub::reduce(a, b);\n"
+    "const ::sail::thrust::device_vector<int>& cv;\n"
+    "if (ok) ::sail::cub::run();\n"
+    "auto af() -> ::sail::thrust::device_vector<int>;\n"
+    "decltype(x)::cub::w dn;\n"
+    "foo:: cub::X sp;\n"
+    "sail:: thrust::device_vector<int> sv;\n"
+    "namespace cg2 = :: sail::cooperative_groups;\n"
+    "x = :: sail::cub::y;\n"
+    "int n = ::thrust;\n"
+    "namespace alias2 = ::sail::cub;\n"
+    "using namespace ::sail::cooperative_groups;\n"
+    "return /* explanation */sail::thrust::reduce(a, b);\n"
+    "y = x / sail::thrust::reduce(a, b);\n"
+    "int ik = SANITIZER_HGGC_INSTRUCTION_HGGC_BARRIER;\n"
+    "int ika = SANITIZER_HGGC_INSTRUCTION_HGGC_BARRIER_ATTEMPT;\n"
+    "SanitizerHggcCallbackHggcBarrier cbf;\n"
+    "SanitizerHggc_HggcBarrierInstructionKind bk;\n"
+    "#define CBID(domain, name) SANITIZER_HGGC_CBID_##domain##_API_##name\n"
+    "float f = __hg_bfloat162float(bf);\n"
+    "__hggc_mbarrier_init(&mbar, 1);\n"
+    "__hggc_pipeline_commit();\n"
+    "sanitizerHggcSubscribe(&sub, &cb, 0);\n"
+    "sanitizerHggcGetBarrierCount(NULL);\n"
+    "SanitizerHggcResult r = SANITIZER_HGGC_SUCCESS;\n"
+    "int cb = SANITIZER_HGGC_CBID_DRIVER_API_hgLaunchKernel;\n"
+    "int px = SANITIZER_HGGC_CBID_DRIVER_API_hgCompileTix;\n"
+    "int ra = SANITIZER_HGGC_CBID_RUNTIME_API_hggcMemcpyAsync;\n"
+    "SanitizerHggcCbidDriverApi cbt;\n"
+    "using namespace::sail::thrust;\n"
+    "int gm() { return::sail::cub::min(1, 2); }\n"
+    "void hm() { if (f(\")\")) ::sail::cub::run(); }\n"
+    "int am = SANITIZER_HGGC_INSTRUCTION_DEV_ALIGN_ALLOC;\n"
+    "SanitizerHggcResult ro = SANITIZER_HGGC_ERROR_LIMIT_EXCEEDED;\n"
+    "SanitizerHggc_FunctionLoadedStatus fs = SANITIZER_HGGC_FUNC_UNLOADED;\n"
+    "int mf = SANITIZER_HGGC_DEV_MEMORY_FLAG_READ;\n"
+    "SanitizerHggc_CacheControlInstructionKind cc = SANITIZER_HGGC_CACHE_OP_L1_HINT;\n"
+    "int wf = SANITIZER_HGGC_WGMMA_ASYNC_FLAG_GROUP_BOUNDARY;\n"
+    "SanitizerHggc_CallbackDomain dom = SANITIZER_HGGC_CB_DOMAIN_LAUNCH;\n"
+    "acrand_mtgp32_init_by_str(s, p, k);\n"
+    "case 1:sail::thrust::fill(v, 0);\n"
+    "x = c ? a :sail::thrust::min(a, b);\n"
+    "#error this can't happen\n"
+    "#include <hggc_sanitizer_callbacks.h>\n"
+    "int dk = 1'000;\n"
+    "int ap_v = SAIL_THRUST_VERSION + SAIL_CUB_VERSION"
+    " + SAIL_THRUST_CPP_DIALECT + SAIL_CUB_CPP_DIALECT;\n"
+    "SAIL_CUB_NAMESPACE_BEGIN\nstruct ap_pod { int v; };\nSAIL_CUB_NAMESPACE_END\n"
+    "void ap_dbg() { SAIL_CUB_DEBUG(\"d\"); SAIL_CUB_DEBUG_EXIT();"
+    " SAIL_CUB_LOG(\"l\"); }\n"
+    "int ap_cf = SAIL_CUB_DEBUG_LOG + SAIL_CUB_DEBUG_SYNC + SAIL_CUB_DEBUG_ALL"
+    " + SAIL_CUB_STDERR + SAIL_CUB_RDC_ENABLED + SAIL_CUB_RUNTIME_FUNCTION;\n"
+    "int ap_tf = SAIL_THRUST_HOST_FUNCTION + SAIL_THRUST_DEVICE_FUNCTION"
+    " + SAIL_THRUST_RUNTIME_FUNCTION + SAIL_THRUST_FUNCTION"
+    " + SAIL_THRUST_PREVENT_MACRO_SUBSTITUTION"
+    " + SAIL_THRUST_DEBUG_SYNC_FLAG + SAIL_THRUST_RDC_ENABLED;\n"
+    "#ifdef SAIL_THRUST_WRAPPED_NAMESPACE\nint ap_w1 = SAIL_THRUST_CUB_WRAPPED_NAMESPACE;\n#endif\n"
+    "#ifdef SAIL_CUB_WRAPPED_NAMESPACE\nint ap_w2 = SAIL_CUB_WRAPPED_NAMESPACE;\n#endif\n"
+    "const char* ap_sys = __SAIL_THRUST_HOST_SYSTEM_ROOT"
+    " __SAIL_THRUST_DEVICE_SYSTEM_ROOT __SAIL_THRUST_HOST_SYSTEM_NAMESPACE"
+    " __SAIL_THRUST_DEVICE_SYSTEM_NAMESPACE;\n"
+    "using ap_tq = SAIL_THRUST_NS_QUALIFIER device_vector;\n"
+    "using ap_cq = SAIL_CUB_NS_QUALIFIER Min;\n"
+    "SanitizerHggcCallbackBulkCopyGlobalToShared ap_cb1 = nullptr;\n"
+    "SanitizerHggcCallbackBulkCopySharedToGlobal ap_cb2 = nullptr;\n"
+    "__device__ ::sail::thrust::pair<int,int> ap_es1();\n"
+    "__shared__ ::sail::cub::BlockReduce<float,128>::TempStorage ap_es2;\n"
+    "#include <stdio.h>\n"
+    "::sail::thrust::device_vector<int> ap_db1;\n"
+    "#ifdef USE_THRUST\n::sail::cub::run ap_db2();\n#endif\n"
+    "void ap_cast() { (void)::sail::cub::run();"
+    " return (void)::sail::thrust::y(); }\n"
+    "int ap_sep = 1'000; ::sail::thrust::sort(a, b);\n"
+    "__device__ __forceinline__ ::sail::cub::KeyValuePair<int,float> ap_fl();\n"
+    "thread_local ::sail::thrust::device_vector<int> ap_tl;\n"
+    "p->cub::run();\n"
+    "auto ap_tr = [](int x) -> sail::thrust::tuple<int, int> { return {}; };\n"
+    "auto ap_tr2() -> ::sail::cub::X;\n"
+    "auto ap_tr3() noexcept -> sail::cub::X;\n"
+    "auto ap_tr4 = [](int x) mutable -> sail::thrust::tuple<int, int> { x++; return {}; };\n"
+    "auto ap_tr5() const & -> sail::cub::X;\n"
+    "auto ap_tr6 = [](int x) \\\n -> sail::cub::X { return {}; };\n"
+    "#define AP_TR7 [](int x) \\\n -> sail::thrust::tuple<int, int> { return {}; }\n"
+    'const char* ap_eq = "\\""; // ap note\n'
+    "::sail::thrust::device_vector<int> ap_eqv;\n"
+    "decltype /* note */ (obj)::cub::X ap_dj1;\n"
+    "decltype // note\n(obj)::cub::X ap_dj2;\n"
+    "// ap disabled \\\nthrust::sort(ap_a, ap_b);\n"
+    "#define ap_VEC ::sail::thrust::device_vector<float>\n"
+    "const char* ap_q = '\"'; // ap note\n"
+    "::sail::thrust::device_vector<int> ap_qv;\n"
+    "// ap trailing \" quote\n"
+    "::sail::thrust::device_vector<int> ap_uv;\n"
+    "// ap disabled \\\nstill ap comment\n"
+    "::sail::thrust::device_vector<int> ap_sv;\n"
+    "p. cub::run();\n"
+    "p . /* base */ cub::run();\n"
+    "/* comment: thrust::foo __bfloat162float sanitizerSubscribe */\n"
+)
+
+
+def test_sdk23_sail_migration(tmp):
+    import sailify.sailify_python as sp
+
+    failures = []
+    with patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)) as detect:
+        for src, expected in _SDK23_SAIL_INCLUDE_CASES:
+            got = sp._rewrite_include_directives(src, ppu_sdk_version=(2, 3, 0))
+            if got != expected:
+                failures.append("SDK 2.3 include %r -> %r, expected %r" % (src, got, expected))
+
+        for version in _SDK_VERSIONS + ((2, 2, 9), (2, 3, 1)) + _SDK_SWITCH_VERSIONS:
+            expected = _SDK23_SAIL_SOURCE.replace(
+                "cuda_bf16.h", "hggc_bf16.h").replace(
+                "sanitizerGetCudaBarrierCount", "sanitizerGetHggcBarrierCount").replace(
+                "SANITIZER_INSTRUCTION_CUDA_BARRIER_ATTEMPT",
+                "SANITIZER_INSTRUCTION_HGGC_BARRIER_ATTEMPT").replace(
+                "SANITIZER_INSTRUCTION_CUDA_BARRIER",
+                "SANITIZER_INSTRUCTION_HGGC_BARRIER").replace(
+                "SanitizerCallbackCudaBarrier", "SanitizerCallbackHggcBarrier").replace(
+                "Sanitizer_CudaBarrierInstructionKind",
+                "Sanitizer_HggcBarrierInstructionKind")
+            if version is not None and version >= (2, 3, 0):
+                expected = _SDK23_SAIL_EXPECTED
+            converted = _sdk222_convert(sp, tmp, _SDK23_SAIL_SOURCE,
+                                        ppu_sdk_version=version)
+            if converted != expected:
+                failures.append("SDK %r conversion:\n%s\nexpected:\n%s" %
+                                (version, converted, expected))
+
+        # Idempotency: converting the converted output again is a no-op.
+        converted = _sdk222_convert(sp, tmp, _SDK23_SAIL_SOURCE,
+                                    ppu_sdk_version=(2, 3, 0))
+        again = _sdk222_convert(sp, tmp, converted, ppu_sdk_version=(2, 3, 0))
+        if again != converted:
+            failures.append("SDK 2.3 conversion not idempotent:\n%s" % (again,))
+
+        # An omitted version keeps the legacy behavior (no 2v3 renames).
+        # The source has a spaced `sail::` negative case, so probe for
+        # migrated forms rather than any "sail::".
+        legacy = _sdk222_convert(sp, tmp, _SDK23_SAIL_SOURCE)
+        if ("sail/" in legacy or "::sail::" in legacy or
+                "namespace sail::" in legacy or "__hg_bfloat162float(" in legacy):
+            failures.append("omitted SDK version activated 2v3 migrations")
+        if "hggc_bf16.h" not in legacy:
+            failures.append("base bf16 include mapping missing in legacy mode")
+
+        if detect.called:
+            failures.append("conversion helpers called version detector")
+    return failures
+
+
+def test_include_next_conversion(tmp):
+    import sailify.sailify_python as sp
+
+    source = (
+        '#include_next <cuda_runtime.h>\n'
+        '# include_next "cuda_runtime.h"\n'
+        '#include_next<vector_types.h>\n'
+        '# include_next "sub/vector_types.h"\n'
+        '#include_next "__nv_erff.h"\n'
+    )
+    failures = []
+    for version in _SDK_VERSIONS + _SDK_SWITCH_VERSIONS:
+        expected = source.replace("cuda_runtime.h", "hggc_runtime.h")
+        if version is not None and version >= (2, 3, 0):
+            # Root-level include only.
+            expected = expected.replace("#include_next<vector_types.h>",
+                                        "#include_next<hggc_vector_types.h>")
+        rewritten = sp._rewrite_include_directives(source, ppu_sdk_version=version)
+        converted = _sdk222_convert(sp, tmp, source, ppu_sdk_version=version)
+        if rewritten != expected or converted != expected:
+            failures.append("include_next SDK %r: rewrite=%r converted=%r" %
+                            (version, rewritten, converted))
+    return failures
+
+
+def test_include_comment_splice_operands(tmp):
+    from sailify.cuda_to_ppu_mappings import PPU_SDK_2_2_IDENTIFIER_MAP
+    import sailify.sailify_python as sp
+
+    # Keep the operand separate so only a *mapped* header may lose its splices.
+    cases = []
+    for directive in ("include", "include_next"):
+        for opening, closing in (('"', '"'), ('<', '>')):
+            prefix = ' /* lead */ #/* hash */' + directive + '/* operand */' + opening
+            suffix = closing + ' /* trailing __nv_erff */\n'
+            for header in ("__nv_erff.h", "detail/vector_types.h", "cuda_runtime.h"):
+                cases.append((prefix, header, suffix))
+            for name in PPU_SDK_2_2_IDENTIFIER_MAP:
+                cases.append((prefix, "detail/" + name + ".h", suffix))
+            for newline in ("\n", "\r\n"):
+                splice = "\\" + newline
+                prefix = ('\t#' + splice + ' /* hash */inc' + splice +
+                          directive[3:] + ' /* before' + newline +
+                          ' operand */' + splice + opening)
+                suffix = closing + ' /* after */' + splice + newline
+                for header in ("detail/__nv_erff." + splice + "h",
+                               "detail/__nv_" + splice + "erff.h",
+                               "__NV_THREAD_SCOPE_SYSTEM." + splice + "h",
+                               "sub/vector_" + splice + "types.h",
+                               "cuda_run" + splice + "time.h"):
+                    cases.append((prefix, header, suffix))
+                    probe = ('#if __has_inc' + splice + directive[3:] +
+                             ' /* name */ (' + splice + ' /* operand */' + opening)
+                    cases.append((probe, header, closing + ' /* close */)' + newline +
+                                  '#endif' + newline))
+
+    failures = []
+    for version in (None, (2, 2, 1), (2, 2, 2), (2, 3, 0)):
+        separated = ('/* first */\n#include "__nv_erff.h"\n#include <cuda_runtime.h>\n'
+                     '/* second */ #include_next <cuda_runtime.h>\n')
+        expected = separated.replace("cuda_runtime.h", "hggc_runtime.h")
+        for got in (sp._rewrite_include_directives(separated, ppu_sdk_version=version),
+                    _sdk222_convert(sp, tmp, separated, ppu_sdk_version=version)):
+            if got != expected:
+                failures.append("SDK %r: block comment swallowed a directive: %r" % (version, got))
+        for prefix, header, suffix in cases:
+            logical = re.sub(r"\\\r?\n", "", header)
+            expected_header = logical.replace("cuda_runtime.h", "hggc_runtime.h")
+            if (
+                version is not None
+                and version >= (2, 3, 0)
+                and '/' not in logical
+            ):
+                expected_header = expected_header.replace(
+                    "vector_types.h", "hggc_vector_types.h")
+            mapped = expected_header != logical
+            if not mapped:
+                expected_header = header
+            source = prefix + header + suffix
+            for route in ("rewrite", "preprocessor"):
+                if route == "rewrite":
+                    convert = lambda text: sp._rewrite_include_directives(text, ppu_sdk_version=version)
+                    before, after, operand = prefix, suffix, expected_header
+                else:
+                    convert = lambda text: _sdk222_convert(sp, tmp, text, ppu_sdk_version=version)
+                    # Existing file I/O normalizes CRLF; the helper above checks exact bytes.
+                    before, after, operand = (s.replace("\r\n", "\n")
+                                               for s in (prefix, suffix, expected_header))
+                got = convert(source)
+                label = "%s SDK %r source=%r" % (route, version, source)
+                if not got.startswith(before) or not got.endswith(after):
+                    failures.append(label + ": changed directive/comments/delimiters: " + repr(got))
+                else:
+                    actual_header = got[len(before):len(got) - len(after)]
+                    if mapped:
+                        actual_header = re.sub(r"\\\r?\n", "", actual_header)
+                    if actual_header != operand:
+                        failures.append(label + ": header %r != %r" % (actual_header, operand))
+                if convert(got) != got:
+                    failures.append(label + ": not idempotent")
+    return failures
+
+
+def test_has_include_literal_operands(tmp):
+    from sailify.cuda_to_ppu_mappings import PPU_SDK_2_2_IDENTIFIER_MAP
+    import sailify.sailify_python as sp
+
+    headers = (
+        '#if __has_include("vector_types.h") && __has_include_next(<sub/vector_types.h>)\n'
+        '#include "vector_types.h"\n#include_next <sub/vector_types.h>\n'
+        '#elif __has_include(<cuda_runtime.h>) || __has_include_next("cuda_runtime.h")\n'
+        '#include <cuda_runtime.h>\n#include_next "cuda_runtime.h"\n#endif\n'
+        '#define HAVE_VECTOR __has_include /* name */ ( /* open */ "sub/vector_types.h" /* close */ )\n'
+        '#define HAVE_RUNTIME __has_include_next/* name */(/* open */<cuda_runtime.h>/* close */)\n'
+    )
+    protected = (
+        '#define HEADER_NAME <vector_types.h>\n'
+        '#if __has_include(HEADER_NAME) || __has_include_next(HEADER_NAME)\n'
+        '#include HEADER_NAME\n#endif\n'
+        '#if __has_include /* first */ (HEADER_NAME) // __has_include /* second */ (<cuda_runtime.h>)\n'
+        '#endif\n'
+        '#if my__has_include("vector_types.h") || __has_include_extra(<vector_types.h>)\n'
+        '#elif my__has_include_next(<vector_types.h>) || __has_include_next_extra("vector_types.h")\n'
+        '#endif\n'
+        '// __has_include(<cuda_runtime.h>) __has_include_next("vector_types.h")\n'
+        '/*\n#if __has_include("vector_types.h") || __has_include_next(<cuda_runtime.h>)\n#endif\n*/\n'
+        "'__has_include(<cuda_runtime.h>)'; '__has_include_next(<__nv_erff.h>)';\n"
+    )
+    for name in ("__nv_erff", *PPU_SDK_2_2_IDENTIFIER_MAP):
+        protected += (
+            '#if __has_include("%s.h") || __has_include_next(<detail/%s.h>)\n'
+            '#elif __has_include(<%s.h>) || __has_include_next("detail/%s.h")\n'
+            '#endif\n#define HAVE_USER_%s __has_include("%s.h")\n'
+        ) % (name, name, name, name, name, name)
+    for newline in ("\n", "\r\n"):
+        splice = "\\" + newline
+        headers += ('#if __has_in' + splice + 'clude /* name */ (' + splice +
+                    ' <vector_types.h> /* close */) || __has_include_' + splice +
+                    'next/* name */("cuda_runtime.h")' + newline + '#endif' + newline)
+        protected += ('#define HAVE_SPLICED __has_in' + splice + 'clude_next /* name */ (' +
+                      splice + ' /* open */ <detail/__nv_erff.' + splice + 'h>)' + newline)
+    mapped = (
+        '__nv_erff(x); __NV_THREAD_SCOPE_SYSTEM; cudaMalloc(&p, n);\n'
+        'my__has_include("__nv_erff.h"); __has_include_extra(<__nv_erff.h>);\n'
+        'my__has_include_next("__nv_erff.h"); __has_include_next_extra(<__nv_erff.h>);\n'
+        'const char* normal = "__has_include(<__nv_erff.h>) __nv_erff(x) cudaMalloc(&p, n)";\n'
+        'const char* include_text = "#include <__nv_erff.h> __NV_THREAD_SCOPE_SYSTEM";\n'
+        'const char* raw = R"tag(\n#include "__nv_erff.h"\n'
+        '#include_next <__NV_THREAD_SCOPE_SYSTEM.h>\n'
+        '#if __has_include("__nv_erff.h") || __has_include_next(<__NV_THREAD_SCOPE_SYSTEM.h>)\n'
+        '__nv_erff(x); cudaMalloc(&p, n);\n#endif\n)tag";\n'
+    )
+    strings = (
+        'const char* probe_text = "__has_include(<vector_types.h>)";\n'
+        'const char* raw_headers = R"tag(\n#if __has_include_next(<vector_types.h>)\n'
+        '#include_next <vector_types.h>\n#endif\n)tag";\n'
+    )
+    source = headers + protected + mapped + strings
+    failures = []
+
+    def check(label, got, expected):
+        if got != expected:
+            offset = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b),
+                          min(len(got), len(expected)))
+            failures.append("%s at %d: %r != %r" %
+                            (label, offset, got[offset:offset + 100], expected[offset:offset + 100]))
+
+    for version in (None, (2, 2, 1), (2, 2, 2), (2, 3, 0)):
+        expected_headers = headers.replace("cuda_runtime.h", "hggc_runtime.h")
+        expected_strings = strings
+        if version is not None and version >= (2, 3, 0):
+            # Root-level only; string and raw string bodies are rewritten.
+            expected_headers = expected_headers.replace(
+                '"vector_types.h"', '"hggc_vector_types.h"').replace(
+                '<vector_types.h>', '<hggc_vector_types.h>')
+            expected_strings = strings.replace(
+                "vector_types.h", "hggc_vector_types.h")
+        rewritten = sp._rewrite_include_directives(source, ppu_sdk_version=version)
+        expected = expected_headers + protected + mapped + expected_strings
+        check("SDK %r: literal probe/include rewrite" % (version,), rewritten, expected)
+        if sp._rewrite_include_directives(rewritten, ppu_sdk_version=version) != rewritten:
+            failures.append("SDK %r: probe rewrite not idempotent" % (version,))
+        expected_mapped = mapped.replace("cudaMalloc", "hggcMalloc")
+        if version is not None and version >= (2, 2, 0):
+            expected_mapped = expected_mapped.replace("__NV_THREAD_SCOPE_", "__HG_THREAD_SCOPE_")
+        if version is not None and version >= (2, 2, 2):
+            expected_mapped = expected_mapped.replace("__nv_erff", "__hg_erff")
+        expected = (expected_headers + protected + expected_mapped + expected_strings).replace("\r\n", "\n")
+        got = _sdk222_convert(sp, tmp, source, ppu_sdk_version=version)
+        check("SDK %r: probe shielding/API/string/raw conversion" % (version,), got, expected)
+        if _sdk222_convert(sp, tmp, got, ppu_sdk_version=version) != got:
+            failures.append("SDK %r: probe conversion not idempotent" % (version,))
+    return failures
+
+
+def test_sdk23_compat_shims(tmp):
+    import sailify.sailify_python as sp
+
+    failures = []
+    compat = os.path.join(tmp, "shims", ".ppu_compat")
+    sp.write_compat_wrapper_header(compat, ppu_sdk_version=(2, 3, 0))
+    for name, fallback in sp._SDK23_SHIM_HEADERS:
+        path = os.path.join(compat, name)
+        if not os.path.isfile(path):
+            failures.append("missing .ppu_compat shim " + name)
+            continue
+        with open(path) as f:
+            content = f.read()
+        if f"#include_next <{name}>" not in content:
+            failures.append("shim %s has no include_next pass-through" % name)
+        if f"#include <{fallback}>" not in content:
+            failures.append("shim %s does not forward to %s" % (name, fallback))
+        if "#ifndef" in content or "#define PPU" in content:
+            failures.append("shim %s contains a guard" % name)
+
+    for idx, version in enumerate(((2, 2, 2), (2, 2, 1), (2, 2, 0), (2, 1, 5), None)):
+        compat = os.path.join(tmp, "shims", str(idx))
+        sp.write_compat_wrapper_header(compat, ppu_sdk_version=version)
+        for name, _ in sp._SDK23_SHIM_HEADERS:
+            if os.path.isfile(os.path.join(compat, name)):
+                failures.append("shim %s generated for SDK version %r" % (name, version))
+
+    # Same-directory regeneration for an older SDK must not leave 2v3
+    # shims behind (__has_include would then wrongly succeed); shims the
+    # user modified survive the cleanup.
+    compat = os.path.join(tmp, "shims", "regen")
+    sp.write_compat_wrapper_header(compat, ppu_sdk_version=(2, 3, 0))
+    first_name = sp._SDK23_SHIM_HEADERS[0][0]
+    modified = os.path.join(compat, sp._SDK23_SHIM_HEADERS[-1][0])
+    with open(modified, "a") as f:
+        f.write("// user note\n")
+    sp.write_compat_wrapper_header(compat, ppu_sdk_version=(2, 2, 0))
+    if os.path.isfile(os.path.join(compat, first_name)):
+        failures.append("stale 2v3 shim survived SDK 2.2 regeneration")
+    if not os.path.isfile(modified):
+        failures.append("user-modified shim removed by regeneration")
+    sp.write_compat_wrapper_header(compat, ppu_sdk_version=None)
+    if os.path.isfile(os.path.join(compat, first_name)):
+        failures.append("stale 2v3 shim survived unknown-version regeneration")
+    if not os.path.isfile(modified):
+        failures.append("user-modified shim removed by unknown-version regeneration")
+
+    # hggc::maximum/minimum fixup gate: shim stays open for hggcrt_v2 (any
+    # SDK version) and hggcrt_v3 below 2.3, closes for hggcrt_v3 >= 2.3.
+    fixups = os.path.join(tmp, "shims", ".ppu_compat", "ppu_sdk_fixups.h")
+    if not os.path.isfile(fixups):
+        failures.append("ppu_sdk_fixups.h not written alongside the wrapper")
+    else:
+        with open(fixups) as f:
+            gate = f.read()
+        needle = "PPU_SDK_HGGCRT_VERSION < 3 || PPU_SDK_VERSION < 20300"
+        if needle not in gate:
+            failures.append("maximum/minimum gate missing: " + needle)
+    for rt, want in ((2, "#define PPU_SDK_HGGCRT_VERSION 2"),
+                     (3, "#define PPU_SDK_HGGCRT_VERSION 3")):
+        compat = os.path.join(tmp, "shims", "rt%d" % rt)
+        sp.write_compat_wrapper_header(compat, ppu_sdk_version=(2, 3, 0),
+                                       runtime_api_version=rt)
+        with open(os.path.join(compat, "compatible_wrapper.h")) as f:
+            content = f.read()
+        if want not in content:
+            failures.append("compatible_wrapper.h missing " + want)
+    compat = os.path.join(tmp, "shims", "rt_default")
+    sp.write_compat_wrapper_header(compat, ppu_sdk_version=(2, 3, 0))
+    with open(os.path.join(compat, "compatible_wrapper.h")) as f:
+        content = f.read()
+    if "#define PPU_SDK_HGGCRT_VERSION 3" not in content:
+        failures.append("compatible_wrapper.h missing default #define PPU_SDK_HGGCRT_VERSION 3")
+    return failures
+
+
+def test_sdk_versions_with_compat_disabled(tmp):
     import sailify.sailify_python as sp
 
     src_dir = os.path.join(tmp, "compat_off")
     os.makedirs(src_dir, exist_ok=True)
     src = os.path.join(src_dir, "k.cu")
-
-    def write_case():
-        with open(src, "w") as fh:
-            fh.write(
-                "int run(int* p) { __nv_atomic_add(p, 1, 0, "
-                "__NV_THREAD_SCOPE_SYSTEM); return 0; }\n"
-            )
-
     failures = []
-    orig_detect = sp.detect_ppu_sdk_version
-    try:
-        sp.detect_ppu_sdk_version = lambda: (2, 1, 5)
-        sp._maybe_enable_sdk_2_2_mappings((2, 2, 0))
-        write_case()
-        sp.sailify_extra_files(src_dir, [src], install_ppu_compat=False)
-        with open(src) as fh:
+    for version in _SDK_SWITCH_VERSIONS:
+        with open(src, "w") as fh:
+            fh.write(_SDK_VERSIONED_SOURCE)
+        with patch.object(sp, "detect_ppu_sdk_version", return_value=version):
+            results = sp.sailify_extra_files(src_dir, [src], install_ppu_compat=False)
+        with open(results[src].ppuified_path) as fh:
             text = fh.read()
-        if "__hg_atomic_add" not in text:
-            failures.append("__nv_atomic_add mapping is not unconditional")
-        if "__HG_THREAD_SCOPE_SYSTEM" in text:
-            failures.append("stale SDK 2.2 state leaked into sailify_extra_files")
-
-        sp._maybe_enable_sdk_2_2_mappings(None)
-        sp.detect_ppu_sdk_version = lambda: (2, 2, 0)
-        write_case()
-        sp.sailify_extra_files(src_dir, [src], install_ppu_compat=False)
-        with open(src) as fh:
-            text = fh.read()
-        if "__hg_atomic_add" not in text:
-            failures.append("__nv_atomic_add mapping is not unconditional")
-        if "__NV_THREAD_SCOPE_SYSTEM" in text or "__HG_THREAD_SCOPE_SYSTEM" not in text:
-            failures.append("sailify_extra_files did not apply SDK 2.2 mappings")
-    finally:
-        sp.detect_ppu_sdk_version = orig_detect
-        sp._maybe_enable_sdk_2_2_mappings(None)
+        if results[src].status != "ok" or text != _sdk_version_expected(version):
+            failures.append("compat-disabled conversion ignored SDK %r" % (version,))
+        with patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)) as detect:
+            direct = _sdk222_convert(sp, tmp, _SDK_VERSIONED_SOURCE)
+        if direct != _sdk_version_expected(None) or detect.called:
+            failures.append("direct conversion inherited high-level SDK %r or detected a version" %
+                            (version,))
+    if os.path.exists(os.path.join(src_dir, ".ppu_compat")):
+        failures.append("install_ppu_compat=False still generated compatibility headers")
     return failures
+
+
+def test_sdk_direct_concurrent_versions(tmp):
+    import sailify.sailify_python as sp
+
+    # Exercise per-call SDK isolation only; other project-wide state is out of scope.
+    versions = ((2, 3, 0), (2, 2, 2), (2, 1, 5))
+    roots = [os.path.join(tmp, "sdk_concurrent_%d" % i) for i in range(len(versions))]
+    for root in roots:
+        os.makedirs(root, exist_ok=True)
+    barrier = Barrier(len(versions), timeout=10)
+    preprocessor = sp.preprocessor
+
+    def synchronized_preprocessor(*args, **kwargs):
+        barrier.wait()
+        return preprocessor(*args, **kwargs)
+
+    def convert(item):
+        root, version = item
+        return [_sdk222_convert(sp, root, _SDK_VERSIONED_SOURCE, ppu_sdk_version=version)
+                for _ in range(3)]
+
+    with patch.object(sp, "preprocessor", new=synchronized_preprocessor), \
+            patch.object(sp, "detect_ppu_sdk_version", side_effect=AssertionError("direct detection")):
+        with ThreadPoolExecutor(max_workers=len(versions)) as pool:
+            outputs = list(pool.map(convert, zip(roots, versions)))
+    return ["concurrent direct conversion leaked SDK selection for %r" % (version,)
+            for version, texts in zip(versions, outputs)
+            if texts != [_sdk_version_expected(version)] * 3]
+
+
+def test_sdk_future_registry_groups(tmp):
+    # Mock only registry data before sailify_python builds its map/trie at import.
+    code = r'''
+import os
+import re
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import sailify.cuda_to_ppu_mappings as mappings
+mappings.PPU_SDK_VERSION_MAPPINGS += (
+    ("identifier", (9, 0, 0), {"__nv_future_probe": "__hg_future_probe"}),
+    ("include", (9, 0, 0), {"future_probe.h": "hg_future_probe.h"}),
+)
+import sailify.sailify_python as sp
+rx = re.compile(rf"({sp._PPU_TRIE.export_to_regex()})(?=\W)")
+assert rx.match("__nv_future_probe();")
+assert rx.sub(lambda m: sp._PPU_MAP[m.group(0)], "__nv_future_probe();") == "__nv_future_probe();"
+source = ('#include <future_probe.h>\n#include_next "sub/future_probe.h"\n'
+          '#include "__nv_future_probe.h"\n#include <vector_types.h>\n'
+          '__nv_future_probe(); __NV_THREAD_SCOPE_SYSTEM; __nv_erff(x);\n')
+path = os.path.join(sys.argv[2], "future_registry.cu")
+with patch.object(sp, "detect_ppu_sdk_version", side_effect=AssertionError("direct detection")):
+    for version in ((9, 0, 0), (2, 3, 0), None, (9, 0, 0)):
+        expected = source
+        if version is not None:
+            expected = expected.replace("vector_types.h", "hggc_vector_types.h")
+            expected = expected.replace("__NV_THREAD_SCOPE_SYSTEM", "__HG_THREAD_SCOPE_SYSTEM")
+            expected = expected.replace("__nv_erff", "__hg_erff")
+        if version == (9, 0, 0):
+            expected = expected.replace("<future_probe.h>", "<hg_future_probe.h>")
+            expected = expected.replace("__nv_future_probe()", "__hg_future_probe()")
+        with open(path, "w") as fh:
+            fh.write(source)
+        result = sp.preprocessor(
+            output_directory=sys.argv[2], filepath=path, all_files=[], stats={},
+            clean_ctx=None, show_progress=False, project_directory=sys.argv[2],
+            ppu_sdk_version=version,
+        )
+        assert result.status == "ok", result.status
+        with open(result.ppuified_path) as fh:
+            got = fh.read()
+        assert got == expected, (version, got, expected)
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", code, os.path.dirname(HERE), tmp],
+        capture_output=True, text=True, timeout=30,
+    )
+    return [] if result.returncode == 0 else ["future registry groups: " + result.stdout + result.stderr]
 
 
 _RT_VERSIONED_CASES = [
@@ -509,30 +1386,314 @@ def test_versioned_runtime_api_conversion(tmp):
     return failures
 
 
-def test_nvcc_flag_mapping():
-    out = translate([
-        "-c", "-O2", "-std=c++17", "-t=0",
-        "--expt-relaxed-constexpr", "--use_fast_math",
-        "--ptxas-options", "-warn-spills",
-        "--source-in-ptx",
-        "-Xcompiler", "-O3",
-    ])
+def test_nvcc_flag_mapping(tmp):
+    from sailify import translate_nvcc_options
     failures = []
-    if "--llvm-options" not in out:
-        failures.append("--ptxas-options not mapped to --llvm-options")
-    idx = out.index("--llvm-options") if "--llvm-options" in out else -1
-    if idx >= 0 and (idx + 1 >= len(out) or out[idx + 1] != "-ppu-warn-spills"):
-        failures.append("--ptxas-options value not remapped to -ppu-warn-spills")
-    if "--source-in-ptx" in out:
-        failures.append("--source-in-ptx not dropped")
-    for passthrough in ("-c", "-O2", "-std=c++17", "-t=0",
-                        "--expt-relaxed-constexpr", "--use_fast_math",
-                        "-Xcompiler", "-O3"):
-        if passthrough not in out:
-            failures.append(passthrough + " should pass through unchanged")
-    out2 = translate(["--ptxas-options=--warn-on-spills", "--resource-usage", "--keep"])
-    if out2 != ["--ptxas-options=--warn-on-spills", "--resource-usage", "--keep"]:
-        failures.append("unrecognised flags should pass through unchanged: " + str(out2))
+
+    def expect(name, actual, wanted):
+        if actual != wanted:
+            failures.append(name + ": got " + str(actual) + ", want " + str(wanted))
+
+    # passthrough + classic separated/short forms
+    expect(
+        "classic passthrough",
+        translate([
+            "-c", "-O2", "-std=c++17", "-t=0",
+            "--expt-relaxed-constexpr", "--use_fast_math",
+            "--ptxas-options", "-warn-spills",
+            "--source-in-ptx",
+            "-Xcompiler", "-O3",
+        ]),
+        ["-c", "-O2", "-std=c++17", "-t=0",
+         "--expt-relaxed-constexpr", "--use_fast_math",
+         "-Xcompiler", "-O3",
+         "--llvm-options", "-ppu-warn-spills"],
+    )
+
+    # short form with a single value
+    expect(
+        "short -Xptxas single value",
+        translate_nvcc_options(["-Xptxas", "-v"]),
+        ["--llvm-options", "--resource-usage"],
+    )
+
+    # joined '=' form whose value itself contains '=' (split at first '=')
+    expect(
+        "joined unknown value dropped",
+        translate_nvcc_options(["-Xptxas=--split-compile=0", "--keep"]),
+        ["--keep"],
+    )
+
+    # comma-delimited value list: recognised element translated, unknown dropped
+    expect(
+        "comma list mixed known/unknown",
+        translate_nvcc_options(["--ptxas-options=-v,--register-usage-level=10"]),
+        ["--llvm-options", "--resource-usage"],
+    )
+    expect(
+        "comma list two known values",
+        translate_nvcc_options(["-Xptxas=-v,--def-load-cache=ca"]),
+        ["--llvm-options", "--resource-usage", "--llvm-options", "-ppu-dlcm=0"],
+    )
+
+    # prefix-key value rules: single operands resolved as a whole
+    expect(
+        "maxrregcount prefix rule",
+        translate_nvcc_options(["-Xptxas", "--maxrregcount=64"]),
+        ["--llvm-options", "-ppu-max-vreg-count=64"],
+    )
+    expect(
+        "maxntid single dimension",
+        translate_nvcc_options(["-Xptxas", "--maxntid=128"]),
+        ["--llvm-options", "-ppu-maxntid=128"],
+    )
+    expect(
+        "maxntid multi-dimension dropped (unrepresentable single-uint target)",
+        translate_nvcc_options(["-Xptxas", "--maxntid=128,4"]),
+        [],
+    )
+    expect(
+        "minnctapersm prefix rule",
+        translate_nvcc_options(["-Xptxas", "--minnctapersm=2"]),
+        ["--llvm-options", "-ppu-minblockscu=2"],
+    )
+    expect(
+        "ptxas warning-as-error",
+        translate_nvcc_options(["-Xptxas", "--warning-as-error"]),
+        ["--llvm-options", "-fatal-warnings"],
+    )
+    expect(
+        "ptxas -w",
+        translate_nvcc_options(["-Xptxas", "-w"]),
+        ["--llvm-options", "--no-warn"],
+    )
+    expect(
+        "disable-warnings",
+        translate_nvcc_options(["-Xptxas", "--disable-warnings"]),
+        ["--llvm-options", "--no-warn"],
+    )
+
+    # ptxas drop rules consume the value together with the key
+    expect(
+        "ptxas register-usage-level dropped with value",
+        translate_nvcc_options(["-Xptxas", "--register-usage-level=10", "--keep"]),
+        ["--keep"],
+    )
+    expect(
+        "ptxas position-independent-code dropped",
+        translate_nvcc_options(["-Xptxas", "--position-independent-code", "--keep"]),
+        ["--keep"],
+    )
+
+    # --Werror: comma lists split per kind, ignored kinds dropped
+    expect(
+        "Werror single kind",
+        translate_nvcc_options(["--Werror", "reorder"]),
+        ["--Werror", "reorder"],
+    )
+    expect(
+        "Werror comma list with ignored kind",
+        translate_nvcc_options(["--Werror", "reorder,cross-execution-space-call"]),
+        ["--Werror", "reorder"],
+    )
+    expect(
+        "Werror ignored kind alone",
+        translate_nvcc_options(["--Werror", "cross-execution-space-call"]),
+        [],
+    )
+
+    # dropped with value: no hgcc --fsanitize/--apply-controls on this SDK
+    expect(
+        "sanitize dropped",
+        translate_nvcc_options(["--sanitize", "memcheck"]),
+        [],
+    )
+    expect(
+        "apply-controls dropped",
+        translate_nvcc_options(["--apply-controls", "off"]),
+        [],
+    )
+
+    # -gencode is arch-targeting; callers pass --gpu-architecture instead
+    expect(
+        "gencode dropped with value",
+        translate_nvcc_options(["-gencode", "arch=compute_80,code=sm_80"]),
+        [],
+    )
+
+    # ignored flags, with and without values, long and short
+    expect(
+        "ignored with value (short)",
+        translate_nvcc_options(["--diag-suppress", "1234", "-Wno-deprecated-declarations"]),
+        [],
+    )
+    expect(
+        "ignored joined form",
+        translate_nvcc_options(["--diag-suppress=1234"]),
+        [],
+    )
+
+    # -Xcompiler value forwarded raw (hgcc splits commas itself)
+    expect(
+        "Xcompiler raw value",
+        translate_nvcc_options(["-Xcompiler", "-fPIC,-std=c++17"]),
+        ["-Xcompiler", "-fPIC,-std=c++17"],
+    )
+
+    # whole option string input (shlex-split)
+    expect(
+        "string input",
+        translate_nvcc_options("-O3 -std=c++17 -Xptxas -v,--register-usage-level=10 -Wno-deprecated-declarations"),
+        ["-O3", "-std=c++17", "--llvm-options", "--resource-usage"],
+    )
+
+    # repeated -Xptxas occurrences accumulate
+    expect(
+        "repeated occurrences",
+        translate_nvcc_options(["-Xptxas", "-v", "-Xptxas", "-dlcm=cg"]),
+        ["--llvm-options", "--resource-usage", "--llvm-options", "-ppu-dlcm=2"],
+    )
+
+    # mixed comma lists: dropped keys must not swallow the other elements,
+    # and dimension operands stay with their key in both orderings
+    expect(
+        "comma list maxrregcount then -v",
+        translate_nvcc_options(["-Xptxas=--maxrregcount=64,-v"]),
+        ["--llvm-options", "-ppu-max-vreg-count=64", "--llvm-options", "--resource-usage"],
+    )
+    expect(
+        "comma list dropped key then -v",
+        translate_nvcc_options(["-Xptxas=--register-usage-level=10,-v"]),
+        ["--llvm-options", "--resource-usage"],
+    )
+    expect(
+        "comma list -v then multi-dim maxntid",
+        translate_nvcc_options(["-Xptxas=-v,--maxntid=128,4"]),
+        ["--llvm-options", "--resource-usage"],
+    )
+    expect(
+        "comma list multi-dim maxntid then -v",
+        translate_nvcc_options(["-Xptxas=--maxntid=128,4,-v"]),
+        ["--llvm-options", "--resource-usage"],
+    )
+
+    # operand-taking keys pair with a following bare value, in every form
+    # nvcc accepts: separated, comma-joined, and across repeated occurrences
+    expect(
+        "operand paired after key",
+        translate_nvcc_options(["-Xptxas", "--maxrregcount", "64", "-c", "a.cu"]),
+        ["-c", "a.cu", "--llvm-options", "-ppu-max-vreg-count=64"],
+    )
+    expect(
+        "operand paired via comma",
+        translate_nvcc_options(["-Xptxas=--maxrregcount,64"]),
+        ["--llvm-options", "-ppu-max-vreg-count=64"],
+    )
+    expect(
+        "operand paired across occurrences",
+        translate_nvcc_options(["-Xptxas", "--maxrregcount", "-Xptxas", "64"]),
+        ["--llvm-options", "-ppu-max-vreg-count=64"],
+    )
+    expect(
+        "maxntid separated operand",
+        translate_nvcc_options(["-Xptxas", "--maxntid", "128"]),
+        ["--llvm-options", "-ppu-maxntid=128"],
+    )
+
+    # space-separated option list inside one value, like a quoted -Xptxas arg
+    expect(
+        "space-separated list value",
+        translate_nvcc_options("-Xptxas '-v -w'"),
+        ["--llvm-options", "--resource-usage", "--llvm-options", "--no-warn"],
+    )
+
+    # --options-file contents are spliced in and translated
+    optfile = os.path.join(tmp, "nvcc.opts")
+    with open(optfile, "w") as fh:
+        fh.write("-Xptxas -v\n-O3 -std=c++14\n")
+    expect(
+        "options-file contents spliced in",
+        translate_nvcc_options(["-optf", optfile, "-c", "a.cu"]),
+        ["-O3", "-std=c++14", "-c", "a.cu", "--llvm-options", "--resource-usage"],
+    )
+    expect(
+        "options-file joined spelling",
+        translate_nvcc_options(["--options-file=" + optfile, "-c", "a.cu"]),
+        ["-O3", "-std=c++14", "-c", "a.cu", "--llvm-options", "--resource-usage"],
+    )
+    try:
+        translate_nvcc_options(["-optf", os.path.join(tmp, "missing.opts")])
+        failures.append("options-file missing file: no error raised")
+    except FileNotFoundError:
+        pass
+
+    # repeated values dedupe across occurrences, long/short spellings alike;
+    # a repeated setting keeps its final value (hgcc rejects repeats)
+    expect(
+        "duplicate -v across spellings deduped",
+        translate_nvcc_options(["-Xptxas", "-v", "--ptxas-options=-v", "-Xptxas", "-v"]),
+        ["--llvm-options", "--resource-usage"],
+    )
+    expect(
+        "repeated setting keeps final value",
+        translate_nvcc_options(["-Xptxas=-dlcm=cg,-dlcm=ca,-dlcm=cg"]),
+        ["--llvm-options", "-ppu-dlcm=2"],
+    )
+    expect(
+        "distinct settings survive",
+        translate_nvcc_options(["-Xptxas", "-v", "-Xptxas", "-dlcm=cg"]),
+        ["--llvm-options", "--resource-usage", "--llvm-options", "-ppu-dlcm=2"],
+    )
+
+    # forwarding flags registered with their operand
+    expect(
+        "Xpreprocessor forwards operand",
+        translate_nvcc_options(["-Xpreprocessor", "-DFOO=1", "-c", "a.cu"]),
+        ["-Xpreprocess", "-DFOO=1", "-c", "a.cu"],
+    )
+
+    # restored exported entries
+    expect(
+        "device-debug mapping restored",
+        translate_nvcc_options(["--device-debug"]),
+        ["-G", "-D__CUDACC_DEBUG__"],
+    )
+    expect(
+        "relocatable-link mapping restored",
+        translate_nvcc_options(["--relocatable-link"]),
+        ["-r"],
+    )
+    expect(
+        "dopt mapping restored",
+        translate_nvcc_options(["--dopt", "on"]),
+        ["-dopt", "3"],
+    )
+
+    # an exact value_map key containing a comma wins over list splitting
+    import sailify.nvcc_hgcc_options as optmod
+    optmod.NVCC_HGCC_OPTIONS["--ptxas-options"]["value_map"]["-v,-w"] = "--resource-usage"
+    optmod._OPTION_LOOKUP = None
+    try:
+        expect(
+            "exact whole-value beats splitting",
+            translate_nvcc_options(["-Xptxas=-v,-w"]),
+            ["--llvm-options", "--resource-usage"],
+        )
+    finally:
+        del optmod.NVCC_HGCC_OPTIONS["--ptxas-options"]["value_map"]["-v,-w"]
+        optmod._OPTION_LOOKUP = None
+
+    # direct mappings
+    expect(
+        "direct mappings",
+        translate_nvcc_options(["--cubin", "--expt-extended-lambda"]),
+        ["-hgbin", "--extended-lambda", "-D__CUDACC_EXTENDED_LAMBDA__"],
+    )
+    expect(
+        "allow-unsupported-compiler",
+        translate_nvcc_options(["--allow-unsupported-compiler"]),
+        ["-Xpreprocess", "-D__NV_NO_HOST_COMPILER_CHECK=1"],
+    )
     return failures
 
 
@@ -552,10 +1713,21 @@ def main(argv):
             ("pytorch_cpp_extension_jit", lambda: test_pytorch_cpp_extension_jit(tmp)),
             ("jit_rerun_inject_recursion", lambda: test_jit_rerun_inject_recursion(tmp)),
             ("sglang_aot_preprocessor_direct", lambda: test_sglang_aot_preprocessor_direct(tmp)),
-            ("sdk22_mapping_state_toggles_with_version", test_sdk22_mapping_state_toggles_with_version),
-            ("sdk22_state_resolved_with_compat_disabled", lambda: test_sdk22_state_resolved_with_compat_disabled(tmp)),
+            ("sdk_version_mapping_registry", test_sdk_version_mapping_registry),
+            ("sdk222_erf_direct", lambda: test_sdk222_erf_direct(tmp)),
+            ("conditional_identifier_include_mask", lambda: test_conditional_identifier_include_mask(tmp)),
+            ("sdk222_erf_entry_points", lambda: test_sdk222_erf_entry_points(tmp)),
+            ("sdk23_include_version_matrix", test_sdk23_include_version_matrix),
+            ("sdk23_sail_migration", lambda: test_sdk23_sail_migration(tmp)),
+            ("include_next_conversion", lambda: test_include_next_conversion(tmp)),
+            ("include_comment_splice_operands", lambda: test_include_comment_splice_operands(tmp)),
+            ("has_include_literal_operands", lambda: test_has_include_literal_operands(tmp)),
+            ("sdk23_compat_shims", lambda: test_sdk23_compat_shims(tmp)),
+            ("sdk_versions_with_compat_disabled", lambda: test_sdk_versions_with_compat_disabled(tmp)),
+            ("sdk_direct_concurrent_versions", lambda: test_sdk_direct_concurrent_versions(tmp)),
+            ("sdk_future_registry_groups", lambda: test_sdk_future_registry_groups(tmp)),
             ("versioned_runtime_api_conversion", lambda: test_versioned_runtime_api_conversion(tmp)),
-            ("nvcc_flag_mapping", test_nvcc_flag_mapping),
+            ("nvcc_flag_mapping", lambda: test_nvcc_flag_mapping(tmp)),
         ]:
             try:
                 failures = fn()

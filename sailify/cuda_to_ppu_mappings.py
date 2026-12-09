@@ -1144,6 +1144,25 @@ PPU_SDK_2_3_IDENTIFIER_MAP = collections.OrderedDict([
     ("__pipeline_memcpy_async", "__hggc_pipeline_memcpy_async"),
     ("__pipeline_wait_prior", "__hggc_pipeline_wait_prior"),
     ("mtgp32_init_by_str", "acrand_mtgp32_init_by_str"),
+    # cuda_occupancy.h enum constants and helpers.
+    ("CACHE_PREFER_EQUAL", "HGGC_CACHE_PREFER_EQUAL"),
+    ("CACHE_PREFER_L1", "HGGC_CACHE_PREFER_L1"),
+    ("CACHE_PREFER_NONE", "HGGC_CACHE_PREFER_NONE"),
+    ("CACHE_PREFER_SHARED", "HGGC_CACHE_PREFER_SHARED"),
+    ("FUNC_SHMEM_LIMIT_DEFAULT", "HGGC_FUNC_SHMEM_LIMIT_DEFAULT"),
+    ("FUNC_SHMEM_LIMIT_OPTIN", "HGGC_FUNC_SHMEM_LIMIT_OPTIN"),
+    ("PARTITIONED_GC_NOT_SUPPORTED", "HGGC_PARTITIONED_GC_NOT_SUPPORTED"),
+    ("PARTITIONED_GC_OFF", "HGGC_PARTITIONED_GC_OFF"),
+    ("PARTITIONED_GC_ON", "HGGC_PARTITIONED_GC_ON"),
+    ("PARTITIONED_GC_ON_STRICT", "HGGC_PARTITIONED_GC_ON_STRICT"),
+    ("PARTITIONED_GC_SUPPORTED", "HGGC_PARTITIONED_GC_SUPPORTED"),
+    ("SHAREDMEM_CARVEOUT_DEFAULT", "HGGC_SHAREDMEM_CARVEOUT_DEFAULT"),
+    ("SHAREDMEM_CARVEOUT_HALF", "HGGC_SHAREDMEM_CARVEOUT_HALF"),
+    ("SHAREDMEM_CARVEOUT_MAX_L1", "HGGC_SHAREDMEM_CARVEOUT_MAX_L1"),
+    ("SHAREDMEM_CARVEOUT_MAX_SHARED", "HGGC_SHAREDMEM_CARVEOUT_MAX_SHARED"),
+    ("__occDivideRoundUp", "__hgOccDivideRoundUp"),
+    ("__occMin", "__hgOccMin"),
+    ("__occRoundUp", "__hgOccRoundUp"),
     ("SANITIZER_ERROR_MAX_LIMIT_RACHED", "SANITIZER_HGGC_ERROR_MAX_LIMIT_RACHED"),
     ("SANITIZER_ERROR_OUT_OF_MEMORY", "SANITIZER_HGGC_ERROR_ALLOC_FAILED"),
     ("SANITIZER_ERROR_API_NOT_IMPLEMENTED", "SANITIZER_HGGC_ERROR_API_UNIMPLEMENTED"),
@@ -2565,6 +2584,21 @@ PPU_SDK_2_3_IDENTIFIER_MAP = collections.OrderedDict([
 PPU_SDK_2_3_IDENTIFIER_PREFIX_MAP = collections.OrderedDict([
     ("SANITIZER_CBID_", "SANITIZER_HGGC_CBID_"),
 ])
+
+# Occupancy limiting-factor flags, activated per runtime API line below.
+PPU_SDK_OCC_LIMIT_IDENTIFIER_MAP = collections.OrderedDict([
+    ("OCC_LIMIT_BARRIERS", "HGGC_OCC_LIMIT_BARRIERS"),
+    ("OCC_LIMIT_BLOCKS", "HGGC_OCC_LIMIT_BLOCKS"),
+    ("OCC_LIMIT_REGISTERS", "HGGC_OCC_LIMIT_REGISTERS"),
+    ("OCC_LIMIT_SHARED_MEMORY", "HGGC_OCC_LIMIT_SHARED_MEMORY"),
+    ("OCC_LIMIT_WARPS", "HGGC_OCC_LIMIT_WARPS"),
+])
+
+# Mappings gated on the runtime API version in addition to the SDK version:
+# (kind, minimum SDK version, required runtime API major, mapping).
+PPU_SDK_RUNTIME_MAPPINGS = (
+    ("identifier", (2, 3, 0), 2, PPU_SDK_OCC_LIMIT_IDENTIFIER_MAP),
+)
 
 CUDA_IDENTIFIER_MAP = collections.OrderedDict([
     ("cudaSuccess", "hggcSuccess"),
@@ -4490,6 +4524,8 @@ CUDA_IDENTIFIER_MAP = collections.OrderedDict([
     ("__CUDACC_VER_MAJOR__", "__COMPATIBLECC_VER_MAJOR__"),
     ("__CUDACC_VER_MINOR__", "__COMPATIBLECC_VER_MINOR__"),
     ("__CUDACC_VER_BUILD__", "__COMPATIBLECC_VER_BUILD__"),
+    ("__CUDA_OCC_MAJOR__", "__HGGC_OCC_MAJOR__"),
+    ("__CUDA_OCC_MINOR__", "__HGGC_OCC_MINOR__"),
     ("__CUDA_NO_HALF_OPERATORS__", "__HGGC_NO_HALF_OPERATORS__"),
     ("__CUDA_NO_HALF_CONVERSIONS__", "__HGGC_NO_HALF_CONVERSIONS__"),
     ("__CUDA_NO_HALF2_OPERATORS__", "__HGGC_NO_HALF2_OPERATORS__"),
@@ -9741,6 +9777,12 @@ CUDA_IDENTIFIER_MAP = collections.OrderedDict([
     ("cudaMemsetAsync_ptsz", "hggcMemsetAsync_ptsz"),
     ("cudaMipmappedArrayGetMemoryRequirements", "hggcMipmappedArrayGetMemoryRequirements"),
     ("cudaMipmappedArrayGetSparseProperties", "hggcMipmappedArrayGetSparseProperties"),
+    ("cudaOccAvailableDynamicSMemPerBlock", "hggcOccAvailableDynamicSMemPerBlock"),
+    ("cudaOccCacheConfig_enum", "hggcOccCacheConfig_enum"),
+    ("cudaOccCacheConfig", "hggcOccCacheConfig"),
+    ("cudaOccCarveoutConfig_enum", "hggcOccCarveoutConfig_enum"),
+    ("cudaOccCarveoutConfig", "hggcOccCarveoutConfig"),
+    ("cudaOccError_enum", "hggcOccError_enum"),
     ("cudaOccDeviceProp", "hggcOccDeviceProp"),
     ("cudaOccDevicePropCheck", "hggcOccDevicePropCheck"),
     ("cudaOccDeviceState", "hggcOccDeviceState"),
@@ -9748,15 +9790,25 @@ CUDA_IDENTIFIER_MAP = collections.OrderedDict([
     ("cudaOccError", "hggcOccError"),
     ("cudaOccFuncAttributes", "hggcOccFuncAttributes"),
     ("cudaOccFuncAttributesCheck", "hggcOccFuncAttributesCheck"),
+    ("cudaOccFuncShmemConfig_enum", "hggcOccFuncShmemConfig_enum"),
+    ("cudaOccFuncShmemConfig", "hggcOccFuncShmemConfig"),
     ("cudaOccInputCheck", "hggcOccInputCheck"),
+    ("cudaOccLimitingFactor_enum", "hggcOccLimitingFactor_enum"),
+    ("cudaOccLimitingFactor", "hggcOccLimitingFactor"),
     ("cudaOccMaxActiveBlocksPerMultiprocessor", "hggcOccMaxActiveBlocksPerMultiprocessor"),
     ("cudaOccMaxBlocksPerMultiprocessor", "hggcOccMaxBlocksPerMultiprocessor"),
     ("cudaOccMaxBlocksPerSMBlockBarrierLimit", "hggcOccMaxBlocksPerSMBlockBarrierLimit"),
     ("cudaOccMaxBlocksPerSMRegsLimit", "hggcOccMaxBlocksPerSMRegsLimit"),
     ("cudaOccMaxBlocksPerSMSmemLimit", "hggcOccMaxBlocksPerSMSmemLimit"),
     ("cudaOccMaxBlocksPerSMWarpsLimit", "hggcOccMaxBlocksPerSMWarpsLimit"),
+    ("cudaOccMaxPotentialOccupancyBlockSizeVariableSMem",
+     "hggcOccMaxPotentialOccupancyBlockSizeVariableSMem"),
     ("cudaOccMaxPotentialOccupancyBlockSize", "hggcOccMaxPotentialOccupancyBlockSize"),
+    ("cudaOccPartitionedGCConfig_enum", "hggcOccPartitionedGCConfig_enum"),
+    ("cudaOccPartitionedGCConfig", "hggcOccPartitionedGCConfig"),
     ("cudaOccPartitionedGCExpected", "hggcOccPartitionedGCExpected"),
+    ("cudaOccPartitionedGCSupport_enum", "hggcOccPartitionedGCSupport_enum"),
+    ("cudaOccPartitionedGCSupport", "hggcOccPartitionedGCSupport"),
     ("cudaOccPartitionedGlobalCachingModeSupport", "hggcOccPartitionedGlobalCachingModeSupport"),
     ("cudaOccRegAllocationGranularity", "hggcOccRegAllocationGranularity"),
     ("cudaOccRegAllocationMaxPerThread", "hggcOccRegAllocationMaxPerThread"),

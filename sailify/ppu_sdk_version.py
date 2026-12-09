@@ -11,6 +11,7 @@ import re
 import shutil
 import logging
 import subprocess
+import threading
 
 __all__ = [
     "DEFAULT_RUNTIME_API_VERSION",
@@ -34,6 +35,7 @@ DEFAULT_RUNTIME_API_VERSION = 3
 
 _hgcc_version_cache = None
 _hgcc_version_queried = False
+_hgcc_version_lock = threading.Lock()
 
 
 def parse_version_string(version_str):
@@ -88,22 +90,25 @@ def _find_hgcc():
 
 def _query_hgcc_version():
     global _hgcc_version_cache, _hgcc_version_queried
-    if _hgcc_version_queried:
+    # Hold the lock until the query has finished, so concurrent callers
+    # wait for the real result instead of seeing the empty cache.
+    with _hgcc_version_lock:
+        if _hgcc_version_queried:
+            return _hgcc_version_cache
+        _hgcc_version_queried = True
+        hgcc = _find_hgcc()
+        if not hgcc:
+            return None
+        try:
+            proc = subprocess.run(
+                [hgcc, "--version"], capture_output=True, text=True, timeout=30
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("Failed to run %s --version: %s", hgcc, exc)
+            _hgcc_version_cache = None
+            return None
+        _hgcc_version_cache = (proc.stdout or "", proc.stderr or "")
         return _hgcc_version_cache
-    _hgcc_version_queried = True
-    hgcc = _find_hgcc()
-    if not hgcc:
-        return None
-    try:
-        proc = subprocess.run(
-            [hgcc, "--version"], capture_output=True, text=True, timeout=30
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        log.warning("Failed to run %s --version: %s", hgcc, exc)
-        _hgcc_version_cache = None
-        return None
-    _hgcc_version_cache = (proc.stdout or "", proc.stderr or "")
-    return _hgcc_version_cache
 
 
 def detect_ppu_sdk_version():

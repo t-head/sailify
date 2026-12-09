@@ -934,6 +934,146 @@ def test_sdk23_sail_migration(tmp):
     return failures
 
 
+# cuda_occupancy.h enum constants in CUDA spelling; HGGC_ from SDK 2.3 on.
+_SDK23_OCCUPANCY_COMMON = (
+    "CACHE_PREFER_EQUAL CACHE_PREFER_L1 CACHE_PREFER_NONE CACHE_PREFER_SHARED "
+    "FUNC_SHMEM_LIMIT_DEFAULT FUNC_SHMEM_LIMIT_OPTIN "
+    "PARTITIONED_GC_NOT_SUPPORTED PARTITIONED_GC_OFF PARTITIONED_GC_ON "
+    "PARTITIONED_GC_ON_STRICT PARTITIONED_GC_SUPPORTED "
+    "SHAREDMEM_CARVEOUT_DEFAULT SHAREDMEM_CARVEOUT_HALF "
+    "SHAREDMEM_CARVEOUT_MAX_L1 SHAREDMEM_CARVEOUT_MAX_SHARED"
+).split()
+_SDK23_OCCUPANCY_HELPERS = "__occDivideRoundUp __occMin __occRoundUp".split()
+_SDK23_OCCUPANCY_V2_ONLY = (
+    "OCC_LIMIT_BARRIERS OCC_LIMIT_BLOCKS OCC_LIMIT_REGISTERS "
+    "OCC_LIMIT_SHARED_MEMORY OCC_LIMIT_WARPS"
+).split()
+_SDK23_OCCUPANCY_SOURCE = (
+    "#include <cuda_occupancy.h>\n"
+    "cudaOccFuncAttributes attr;\n"
+    "int a = CACHE_PREFER_SHARED + SHAREDMEM_CARVEOUT_MAX_SHARED;\n"
+    "int b = PARTITIONED_GC_OFF + FUNC_SHMEM_LIMIT_DEFAULT;\n"
+    "int c = CACHE_PREFER_NONE + CACHE_PREFER_L1 + CACHE_PREFER_EQUAL;\n"
+    "int d = PARTITIONED_GC_ON + PARTITIONED_GC_ON_STRICT;\n"
+    "int e = PARTITIONED_GC_NOT_SUPPORTED + PARTITIONED_GC_SUPPORTED;\n"
+    "int f = FUNC_SHMEM_LIMIT_OPTIN + SHAREDMEM_CARVEOUT_DEFAULT;\n"
+    "int g = SHAREDMEM_CARVEOUT_HALF + SHAREDMEM_CARVEOUT_MAX_L1;\n"
+    "unsigned h = OCC_LIMIT_WARPS | OCC_LIMIT_REGISTERS | OCC_LIMIT_SHARED_MEMORY;\n"
+    "unsigned i = OCC_LIMIT_BLOCKS | OCC_LIMIT_BARRIERS;\n"
+    "int j = MY_CACHE_PREFER_NONE, k = CACHE_PREFER_NONE_2;\n"
+    "cudaOccCacheConfig cc = (cudaOccCacheConfig)CACHE_PREFER_SHARED;\n"
+    "cudaOccCarveoutConfig cv = (cudaOccCarveoutConfig)SHAREDMEM_CARVEOUT_MAX_SHARED;\n"
+    "cudaOccFuncShmemConfig fs = (cudaOccFuncShmemConfig)FUNC_SHMEM_LIMIT_OPTIN;\n"
+    "cudaOccPartitionedGCConfig pg = (cudaOccPartitionedGCConfig)PARTITIONED_GC_ON;\n"
+    "cudaOccPartitionedGCSupport ps = (cudaOccPartitionedGCSupport)PARTITIONED_GC_SUPPORTED;\n"
+    "cudaOccLimitingFactor lf = (cudaOccLimitingFactor)OCC_LIMIT_WARPS;\n"
+    "int lf2 = cudaOccAvailableDynamicSMemPerBlock(p, a)\n"
+    "    + cudaOccMaxPotentialOccupancyBlockSizeVariableSMem(p, a, b, c);\n"
+    "int l = HGPTI_FUNC_SHMEM_LIMIT_DEFAULT;\n"
+    "int m = HGGC_PARTITIONED_GC_OFF;\n"
+    "cudaOccError_enum m1 = (cudaOccError_enum)0;\n"
+    "cudaOccCacheConfig_enum m2 = (cudaOccCacheConfig_enum)0;\n"
+    "cudaOccCarveoutConfig_enum m3 = (cudaOccCarveoutConfig_enum)0;\n"
+    "cudaOccFuncShmemConfig_enum m4 = (cudaOccFuncShmemConfig_enum)0;\n"
+    "cudaOccLimitingFactor_enum m5 = (cudaOccLimitingFactor_enum)0;\n"
+    "cudaOccPartitionedGCConfig_enum m6 = (cudaOccPartitionedGCConfig_enum)0;\n"
+    "cudaOccPartitionedGCSupport_enum m7 = (cudaOccPartitionedGCSupport_enum)0;\n"
+    "int ver = __CUDA_OCC_MAJOR__ * 100 + __CUDA_OCC_MINOR__;\n"
+    "int o = __occDivideRoundUp(a, b) + __occMin(a, b) + __occRoundUp(a, b);\n"
+    "int p = my__occMin(1, 2), q = __occMinimum(1, 2);\n"
+    "/* PARTITIONED_GC_OFF FUNC_SHMEM_LIMIT_DEFAULT */\n"
+    "const char* s = \"PARTITIONED_GC_OFF\";\n"
+)
+
+
+def _sdk23_occupancy_expected(version, runtime_api_version):
+    # Base mappings apply for every SDK; string literals are rewritten like
+    # identifiers, comments are left alone.
+    renames = {"cuda_occupancy.h": "hggc_occupancy.h",
+               "__CUDA_OCC_MAJOR__": "__HGGC_OCC_MAJOR__",
+               "__CUDA_OCC_MINOR__": "__HGGC_OCC_MINOR__"}
+    # Every cudaOcc* identifier has a plain hggcOcc* counterpart.
+    for name in re.findall(r"\bcudaOcc\w+", _SDK23_OCCUPANCY_SOURCE):
+        renames[name] = "hggc" + name[4:]
+    if version is not None and version >= (2, 3, 0):
+        renames.update({n: "HGGC_" + n for n in _SDK23_OCCUPANCY_COMMON})
+        renames.update({n: "__hgOcc" + n[len("__occ"):] for n in _SDK23_OCCUPANCY_HELPERS})
+        if runtime_api_version == 2:
+            renames.update({n: "HGGC_" + n for n in _SDK23_OCCUPANCY_V2_ONLY})
+    expected = []
+    for line in _SDK23_OCCUPANCY_SOURCE.splitlines(True):
+        if "/*" in line:
+            expected.append(line)  # comments stay as-is
+            continue
+        for old, new in renames.items():
+            line = re.sub(r"\b%s\b" % old, new, line)
+        expected.append(line)
+    return "".join(expected)
+
+
+def test_sdk23_occupancy_enum_renames(tmp):
+    import sailify.cuda_to_ppu_mappings as mappings
+    import sailify.sailify_python as sp
+
+    failures = []
+    # SDK 2.3 with either runtime API line, plus every older selection.
+    matrix = [(None, None), ((2, 1, 5), None), ((2, 2, 2), None),
+              ((2, 3, 0), None), ((2, 3, 0), 2), ((2, 3, 0), 3),
+              ((2, 3, 1), 2), ((2, 3, 0), 4)]
+    for version, api in matrix:
+        expected = _sdk23_occupancy_expected(version, api)
+        with patch.object(sp, "detect_runtime_api_version", return_value=api):
+            converted = _sdk222_convert(sp, tmp, _SDK23_OCCUPANCY_SOURCE,
+                                        ppu_sdk_version=version)
+            again = _sdk222_convert(sp, tmp, converted, ppu_sdk_version=version)
+        if converted != expected:
+            failures.append("SDK %r / runtime API %r occupancy conversion:\n%s\nexpected:\n%s" %
+                            (version, api, converted, expected))
+        if again != converted:
+            failures.append("SDK %r / runtime API %r occupancy conversion not idempotent" %
+                            (version, api))
+
+    # The enum tags and the version macros are plain base mappings.
+    for name in ("cudaOccCacheConfig_enum", "cudaOccCarveoutConfig_enum",
+                 "cudaOccError_enum", "cudaOccFuncShmemConfig_enum",
+                 "cudaOccLimitingFactor_enum", "cudaOccPartitionedGCConfig_enum",
+                 "cudaOccPartitionedGCSupport_enum"):
+        if mappings.CUDA_IDENTIFIER_MAP.get(name) != "hggc" + name[4:]:
+            failures.append("base mapping missing " + name)
+    for name in ("__CUDA_OCC_MAJOR__", "__CUDA_OCC_MINOR__"):
+        if mappings.CUDA_IDENTIFIER_MAP.get(name) != name.replace("CUDA", "HGGC"):
+            failures.append("base mapping missing " + name)
+    # The resolver picks the runtime-API-gated group by that version only.
+    occ_limit_map = dict(mappings.PPU_SDK_OCC_LIMIT_IDENTIFIER_MAP)
+    if occ_limit_map != {n: "HGGC_" + n for n in _SDK23_OCCUPANCY_V2_ONLY}:
+        failures.append("OCC_LIMIT mapping must contain exactly the five names")
+    common = dict(mappings.PPU_SDK_2_3_IDENTIFIER_MAP)
+    for name in _SDK23_OCCUPANCY_COMMON:
+        if common.get(name) != "HGGC_" + name:
+            failures.append("SDK 2.3 mapping missing " + name)
+        if name in occ_limit_map:
+            failures.append(name + " must not depend on the runtime API")
+    for name in _SDK23_OCCUPANCY_HELPERS:
+        if common.get(name) != "__hgOcc" + name[len("__occ"):]:
+            failures.append("SDK 2.3 mapping missing " + name)
+    for api, present in ((2, True), (3, False), (None, False)):
+        got = sp._get_versioned_mappings("identifier", (2, 3, 0), api)
+        if (got.get("OCC_LIMIT_WARPS") == "HGGC_OCC_LIMIT_WARPS") != present:
+            failures.append("runtime API %r selected the OCC_LIMIT mapping wrongly" % (api,))
+    for version, api in (((2, 2, 2), 2), (None, 2)):
+        got = sp._get_versioned_mappings("identifier", version, api)
+        if "OCC_LIMIT_WARPS" in got or "CACHE_PREFER_L1" in got:
+            failures.append("SDK %r activated SDK 2.3 occupancy mappings" % (version,))
+    for kind in ("identifier_prefix", "include", "include_prefix", "namespace"):
+        got = sp._get_versioned_mappings(kind, (2, 3, 0), 2)
+        if got != sp._get_versioned_mappings(kind, (2, 3, 0)):
+            failures.append("runtime API leak into %s mappings" % kind)
+    for name in occ_limit_map:
+        if name not in sp._PPU_MAP or not sp._PPU_TRIE.search(name):
+            failures.append(name + " missing entry in map/trie")
+    return failures
+
+
 def test_include_next_conversion(tmp):
     import sailify.sailify_python as sp
 
@@ -1723,6 +1863,7 @@ def main(argv):
             ("include_comment_splice_operands", lambda: test_include_comment_splice_operands(tmp)),
             ("has_include_literal_operands", lambda: test_has_include_literal_operands(tmp)),
             ("sdk23_compat_shims", lambda: test_sdk23_compat_shims(tmp)),
+            ("sdk23_occupancy_enum_renames", lambda: test_sdk23_occupancy_enum_renames(tmp)),
             ("sdk_versions_with_compat_disabled", lambda: test_sdk_versions_with_compat_disabled(tmp)),
             ("sdk_direct_concurrent_versions", lambda: test_sdk_direct_concurrent_versions(tmp)),
             ("sdk_future_registry_groups", lambda: test_sdk_future_registry_groups(tmp)),

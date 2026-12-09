@@ -17,11 +17,23 @@ from sailify.cuda_to_ppu_mappings import (  # noqa: E402
     PPU_SDK_2_3_IDENTIFIER_MAP,
     PPU_SDK_2_3_RENAME_MAP,
     PPU_SDK_2_3_INCLUDE_PREFIX_MAP,
+    PPU_SDK_RUNTIME_MAPPINGS,
 )
 
 IDENT = re.compile(r"^\w+$")
 _TOKEN_RE = re.compile(r"[A-Za-z_]\w*")
 _RELEASE_VER_RE = re.compile(r"Release version (\d+)\.(\d+)")
+_HGGCRT_VER_RE = re.compile(r"hggcrt_version\s*:\s*v(\d+)")
+
+
+def _sdk_runtime_api_version(ppu_sdk):
+    """hggcrt major version from VERSION.txt, or None when unreadable."""
+    try:
+        with open(os.path.join(ppu_sdk, "VERSION.txt"), errors="replace") as fh:
+            m = _HGGCRT_VER_RE.search(fh.read())
+    except OSError:
+        return None
+    return int(m.group(1)) if m else None
 
 
 def _sdk_version_int(ppu_sdk):
@@ -101,6 +113,18 @@ def main():
             npass += 1
         else:
             failures.append(dest)
+
+    # Runtime-API-gated mappings are checked on their own runtime API line.
+    api_version = _sdk_runtime_api_version(ppu_sdk)
+    for _kind, _minimum, required_api, mapping in PPU_SDK_RUNTIME_MAPPINGS:
+        if required_api != api_version:
+            continue
+        for dest in mapping.values():
+            checked += 1
+            if _dest_present(dest):
+                npass += 1
+            else:
+                failures.append(dest)
 
     # Include destinations must resolve to real files under the SDK tree.
     for dest in PPU_SDK_2_3_RENAME_MAP.values():

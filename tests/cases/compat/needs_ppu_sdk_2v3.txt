@@ -5,3 +5,4 @@ sanitizer_api/patching_api
 sanitizer_api/cbid_api
 cccl_macro_api/macros
 texture_api/types
+occupancy_api/enums

@@ -9,6 +9,7 @@ sailify converts CUDA source code to HGGC code and generates `.ppu_compat/` head
 - Maintain compatibility with **all released PPU_SDK versions starting from 2.1**. New mappings, stubs, shim retirement, and default changes must be scoped to the relevant SDK versions without regressing older releases.
 - Compatibility headers installed into `.ppu_compat/` provide only stubs, include forwarding, and compatibility glue, except for the compile-time fixup layer in `sailify/ppu_sdk_fixups.h`. Implementing missing APIs' real functionality belongs in PPU_SDK, not sailify.
 - Follow the existing Python style: four-space indentation; English code, comments, and documentation.
+- Maintain `__all__` whenever a class or function is added, removed, or moved: every public class and function a module defines must be listed in its `__all__`, and names imported from other modules must not be. Downstream projects embed sailify as a package and run public-API checks that fail on both a definition missing from `__all__` and an imported name exported from a module without `__all__`.
 
 ## Where changes belong
 

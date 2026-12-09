@@ -16,6 +16,8 @@ import logging
 
 from .probe import probe_supported_apis
 
+__all__ = ["generate_stubs_header", "write_stubs_header"]
+
 log = logging.getLogger(__name__)
 
 _REPORT_ENV = "SAILIFY_STUB_PROBE_REPORT"

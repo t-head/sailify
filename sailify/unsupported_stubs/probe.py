@@ -13,7 +13,7 @@ from ..ppu_sdk_version import _HGCC_VERSION_RE, _find_hgcc
 
 log = logging.getLogger(__name__)
 
-__all__ = ["probe_supported_apis", "find_sdk_lib_dir"]
+__all__ = ["probe_supported_apis", "find_sdk_lib_dir", "ProbeResult"]
 
 # Extra env vars that may point at the SDK root (checked after hgcc).
 _LIB_DIR_ENV_VARS = ("PPU_PATH", "PPU_SDK", "PPU_HOME")

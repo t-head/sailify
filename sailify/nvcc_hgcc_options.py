@@ -25,7 +25,7 @@ import shlex
 NVCC_HGCC_OPTIONS: dict[str, dict] = {
     # ── Direct mappings ──
     '--cubin':                      {'short': '-cubin',                      'map_to': '-hgbin'},
-    '--ptx':                        {'short': '-ptx',                         'map_to': '-hgbin'},
+    '--ptx':                        {'short': '-ptx',                         'map_to': '-llir'},
     '--cuda':                       {'short': '-cuda',                        'map_to': '-hggc'},
     '--extended-lambda':            {'short': '-extended-lambda',             'map_to': ['--extended-lambda', '-D__CUDACC_EXTENDED_LAMBDA__']},
     '--expt-extended-lambda':       {'short': '-expt-extended-lambda',        'map_to': ['--extended-lambda', '-D__CUDACC_EXTENDED_LAMBDA__']},

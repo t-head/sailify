@@ -1535,6 +1535,13 @@ def test_nvcc_flag_mapping(tmp):
             failures.append(name + ": got " + str(actual) + ", want " + str(wanted))
 
     # passthrough + classic separated/short forms
+    namespace = {}
+    exec("from sailify.nvcc_hgcc_options import *", {}, namespace)
+    expect(
+        "module exports",
+        sorted(namespace),
+        ["NVCC_HGCC_OPTIONS", "PPU_ARCHS", "translate_nvcc_options"],
+    )
     expect(
         "classic passthrough",
         translate([
@@ -1654,11 +1661,233 @@ def test_nvcc_flag_mapping(tmp):
         [],
     )
 
-    # -gencode is arch-targeting; callers pass --gpu-architecture instead
+    # Architecture options: NVIDIA archs map to PPU archs (sm_80..sm_88 ->
+    # ppu_10/vm_10, sm_89 and later -> ppu_15/vm_15); without any of them
+    # nothing is added
     expect(
-        "gencode dropped with value",
+        "no architecture option adds nothing",
+        translate_nvcc_options(["-c", "a.cu"]),
+        ["-c", "a.cu"],
+    )
+    expect(
+        "gencode real code",
         translate_nvcc_options(["-gencode", "arch=compute_80,code=sm_80"]),
+        ["-arch=ppu_10", "-arch=ppu_15"],
+    )
+    expect(
+        "arch real",
+        translate_nvcc_options(["-arch=sm_90"]),
+        ["-arch=ppu_15"],
+    )
+    expect(
+        "arch real with arch-specific suffix",
+        translate_nvcc_options(["-arch", "sm_90a", "a.cu"]),
+        ["a.cu", "-arch=ppu_15"],
+    )
+    expect(
+        "arch virtual",
+        translate_nvcc_options(["--gpu-architecture=compute_89"]),
+        ["-arch=vm_15"],
+    )
+    expect(
+        "arch virtual with arch-specific suffix",
+        translate_nvcc_options(["-arch=compute_90a"]),
+        ["-arch=vm_15"],
+    )
+    expect(
+        "arch sm_86 targets ppu_10",
+        translate_nvcc_options(["-arch=sm_86"]),
+        ["-arch=ppu_10"],
+    )
+    expect(
+        "arch sm_87 targets ppu_10",
+        translate_nvcc_options(["--gpu-architecture", "sm_87"]),
+        ["-arch=ppu_10"],
+    )
+    expect(
+        "last arch wins",
+        translate_nvcc_options(["-arch=sm_90", "--gpu-architecture", "sm_80"]),
+        ["-arch=ppu_10", "-arch=ppu_15"],
+    )
+    expect(
+        "arch=all selects every PPU arch once",
+        translate_nvcc_options(["-arch=all", "-c", "a.cu", "-o", "a.o"]),
+        ["-c", "a.cu", "-o", "a.o", "-arch=ppu_10", "-arch=ppu_15"],
+    )
+    expect(
+        "arch=all-major behaves like all",
+        translate_nvcc_options(["-arch=all-major"]),
+        ["-arch=ppu_10", "-arch=ppu_15"],
+    )
+    expect(
+        "arch=native forwarded",
+        translate_nvcc_options(["-arch=native"]),
+        ["-arch=native"],
+    )
+    expect(
+        "PPU arch names forwarded",
+        translate_nvcc_options(["-arch=ppu_15"]),
+        ["-arch=ppu_15"],
+    )
+    expect(
+        "PPU virtual arch names forwarded",
+        translate_nvcc_options(["--gpu-architecture", "vm_10"]),
+        ["-arch=vm_10"],
+    )
+    expect(
+        "unsupported NVIDIA arch selects nothing",
+        translate_nvcc_options(["-gencode", "arch=compute_75,code=sm_75"]),
         [],
+    )
+    expect(
+        "mixed supported and unsupported archs",
+        translate_nvcc_options(["-arch=sm_75", "-gencode", "arch=compute_90,code=sm_90"]),
+        ["-arch=ppu_15"],
+    )
+    expect(
+        "NVIDIA arch no PPU arch serves selects nothing",
+        translate_nvcc_options(["-arch=sm_100"]),
+        [],
+    )
+    expect(
+        "NVIDIA arch between two PPU archs selects nothing",
+        translate_nvcc_options(["-arch=sm_88"]),
+        [],
+    )
+
+    # -arch with -code
+    expect(
+        "arch and code as separate options",
+        translate_nvcc_options(["-arch", "compute_80", "-code", "sm_80"]),
+        ["-arch=ppu_10", "-arch=ppu_15"],
+    )
+    expect(
+        "arch with several codes",
+        translate_nvcc_options(["-arch=compute_89", "-code=sm_89,compute_89"]),
+        ["-arch=ppu_15", "-arch=vm_15"],
+    )
+    try:
+        translate_nvcc_options(["-code", "sm_80"])
+        failures.append("code without arch: no error raised")
+    except ValueError:
+        pass
+    try:
+        translate_nvcc_options(["-arch=sm_80", "-code=sm_80"])
+        failures.append("code with real arch: no error raised")
+    except ValueError:
+        pass
+    try:
+        translate_nvcc_options(["-arch", "compute_90", "-code", "sm_80"])
+        failures.append("incompatible arch and code: no error raised")
+    except ValueError:
+        pass
+    expect(
+        "virtual arch with suffix compatible with same-generation code",
+        translate_nvcc_options(["-arch=compute_90a", "-code=sm_90"]),
+        ["-arch=ppu_15"],
+    )
+
+    # -gencode list forms
+    expect(
+        "gencode bracketed code list",
+        translate_nvcc_options(["-gencode", "arch=compute_80,code=[compute_80,sm_80]"]),
+        ["-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode quoted code list",
+        translate_nvcc_options(["-gencode", 'arch=compute_80,code="compute_80,sm_80"']),
+        ["-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode comma list without brackets",
+        translate_nvcc_options(["-gencode", "arch=compute_80,code=compute_80,sm_80"]),
+        ["-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode code before arch",
+        translate_nvcc_options(["-gencode", 'code="sm_80,compute_80",arch=compute_80']),
+        ["-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode code list before arch",
+        translate_nvcc_options(["-gencode", "code=sm_80,compute_80,arch=compute_80"]),
+        ["-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode code list before arch, quotes removed by the shell",
+        translate_nvcc_options('-gencode code="sm_80,compute_80",arch=compute_80 a.cu'),
+        ["a.cu", "-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode arch and code lists",
+        translate_nvcc_options(["-gencode", "arch=[compute_80,compute_89],code=[sm_89,sm_90]"]),
+        ["-arch=ppu_15"],
+    )
+    expect(
+        "gencode arch list with sm_80 code",
+        translate_nvcc_options(["-gencode", "arch=[compute_80,compute_80],code=[sm_80,sm_89]"]),
+        ["-arch=ppu_10", "-arch=ppu_15"],
+    )
+    expect(
+        "several gencode flags dedupe to each PPU arch once",
+        translate_nvcc_options(["-gencode", "arch=compute_80,code=sm_80",
+                                 "--generate-code", "arch=compute_89,code=sm_89"]),
+        ["-arch=ppu_10", "-arch=ppu_15"],
+    )
+    expect(
+        "gencode joined spelling",
+        translate_nvcc_options(["-gencode=arch=compute_89,code=compute_89"]),
+        ["-arch=vm_15"],
+    )
+    try:
+        translate_nvcc_options(["-gencode", "arch=compute_90,code=sm_80"])
+        failures.append("incompatible gencode arch and code: no error raised")
+    except ValueError:
+        pass
+
+    # single-arch outputs skip the extra arch of sm_80
+    expect(
+        "cubin keeps sm_80 to one arch",
+        translate_nvcc_options(["--cubin", "-arch=sm_80"]),
+        ["-hgbin", "-arch=ppu_10"],
+    )
+    expect(
+        "ptx with a real arch",
+        translate_nvcc_options(["-ptx", "-arch=sm_90"]),
+        ["-llir", "-arch=ppu_15"],
+    )
+    expect(
+        "ptx with a virtual arch adds the real arch",
+        translate_nvcc_options(["-ptx", "-arch=compute_80"]),
+        ["-llir", "-arch=ppu_10", "-arch=vm_10"],
+    )
+    expect(
+        "llir keeps sm_80 to one arch",
+        translate_nvcc_options(["-llir", "-arch=sm_80"]),
+        ["-llir", "-arch=ppu_10"],
+    )
+
+    # LTO codes select the virtual arch and add -dlto
+    expect(
+        "lto code",
+        translate_nvcc_options(["-gencode", "arch=compute_90,code=lto_90"]),
+        ["-arch=vm_15", "-dlto"],
+    )
+    expect(
+        "no-hggc-embed-bc skips virtual archs",
+        translate_nvcc_options(["--no-hggc-embed-bc",
+                                "-gencode", "arch=compute_89,code=[compute_89,sm_89]"]),
+        ["-arch=ppu_15"],
+    )
+
+    # architecture options inside an --options-file are translated too
+    archopts = os.path.join(tmp, "nvcc_arch.opts")
+    with open(archopts, "w") as fh:
+        fh.write("-gencode arch=compute_90,code=sm_90\n")
+    expect(
+        "options-file architecture options",
+        translate_nvcc_options(["-optf", archopts]),
+        ["-arch=ppu_15"],
     )
 
     # ignored flags, with and without values, long and short

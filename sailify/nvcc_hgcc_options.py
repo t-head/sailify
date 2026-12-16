@@ -26,6 +26,8 @@ is emitted once with its final value.
 import re
 import shlex
 
+__all__ = ['NVCC_HGCC_OPTIONS', 'PPU_ARCHS', 'translate_nvcc_options']
+
 NVCC_HGCC_OPTIONS: dict[str, dict] = {
     # ── Direct mappings ──
     '--cubin':                      {'short': '-cubin',                      'map_to': '-hgbin'},
@@ -213,13 +215,14 @@ NVCC_HGCC_OPTIONS: dict[str, dict] = {
     '--generate-code':                    {'short': '-gencode',                            'needs_value': True,   'arch': 'generate-code'},
 }
 
-# PPU archs and the NVIDIA archs they serve. An NVIDIA arch number ('80' in
-# sm_80, '90a' in compute_90a) maps to the entry with the greatest 'lo' not
-# above it; 'real' is the hgcc arch for a real code (sm_), 'virtual' the one
+# PPU archs and the NVIDIA arch numbers ('80' in sm_80, '90a' in
+# compute_90a) they serve, as the nvcc wrapper does. A number without a
+# variant suffix and its 'a' variant map alike; any other number maps to no
+# PPU arch. 'real' is the hgcc arch for a real code (sm_), 'virtual' the one
 # for a virtual or LTO code (compute_, lto_).
 PPU_ARCHS: tuple = (
-    {'lo': 80, 'real': 'ppu_10', 'virtual': 'vm_10'},
-    {'lo': 89, 'real': 'ppu_15', 'virtual': 'vm_15'},
+    {'nvidia': (80, 86, 87), 'real': 'ppu_10', 'virtual': 'vm_10'},
+    {'nvidia': (89, 90), 'real': 'ppu_15', 'virtual': 'vm_15'},
 )
 
 # Translated options that produce a single-arch output. With one of them the
@@ -360,11 +363,15 @@ def _arch_generation(num):
 
 def _ppu_arch(arch):
     """The PPU_ARCHS entry serving the NVIDIA arch *arch*, or None."""
-    generation = _arch_generation(_arch_num(arch))
-    if generation is None:
+    num = _arch_num(arch)
+    if num is None:
         return None
-    return max((ppu for ppu in PPU_ARCHS if generation >= ppu['lo']),
-               key=lambda ppu: ppu['lo'], default=None)
+    if num.endswith('a'):
+        num = num[:-1]
+    if not num.isdigit():
+        return None
+    generation = int(num)
+    return next((ppu for ppu in PPU_ARCHS if generation in ppu['nvidia']), None)
 
 
 def _ppu_arch_name(code):
@@ -389,22 +396,24 @@ def _parse_gencode(value):
     come in either order and each may be a list. Empty when malformed."""
     depth = 0
     quoted = False
-    separator = -1
     for i, ch in enumerate(value):
         if ch == '"':
             quoted = not quoted
-        elif not quoted:
-            if ch == '[':
-                depth += 1
-            elif ch == ']':
-                depth -= 1
-            elif ch == ',' and depth == 0:
-                separator = i
-                break
-    if separator < 0:
+        elif quoted:
+            continue
+        elif ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+        # A code list is comma-separated too, so only a comma that starts the
+        # other field ends this one.
+        elif ch == ',' and depth == 0 and \
+                value[i + 1:].lstrip('"').startswith(('arch=', 'code=')):
+            break
+    else:
         return []
     fields = {}
-    for part in (value[:separator], value[separator + 1:]):
+    for part in (value[:i], value[i + 1:]):
         if len(part) >= 2 and part[0] == part[-1] == '"':
             part = part[1:-1]
         for key in ('arch', 'code'):
@@ -443,9 +452,9 @@ def _translate_arch(arch, codes, gencodes, tokens, out):
 
     pairs = set(gencodes)
     if arch in ('all', 'all-major') and not codes:
-        # every PPU arch, from its first NVIDIA arch as virtual and real
-        pairs.update(('compute_%d' % ppu['lo'], 'sm_%d' % ppu['lo'])
-                     for ppu in PPU_ARCHS)
+        # every PPU arch, each of its NVIDIA archs as virtual and real
+        pairs.update(('compute_%d' % num, 'sm_%d' % num)
+                     for ppu in PPU_ARCHS for num in ppu['nvidia'])
     elif arch and codes:
         pairs.update((arch, code) for code in codes)
     elif arch:

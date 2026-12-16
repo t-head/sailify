@@ -1535,6 +1535,13 @@ def test_nvcc_flag_mapping(tmp):
             failures.append(name + ": got " + str(actual) + ", want " + str(wanted))
 
     # passthrough + classic separated/short forms
+    namespace = {}
+    exec("from sailify.nvcc_hgcc_options import *", {}, namespace)
+    expect(
+        "module exports",
+        sorted(namespace),
+        ["NVCC_HGCC_OPTIONS", "PPU_ARCHS", "translate_nvcc_options"],
+    )
     expect(
         "classic passthrough",
         translate([
@@ -1737,6 +1744,16 @@ def test_nvcc_flag_mapping(tmp):
         translate_nvcc_options(["-arch=sm_75", "-gencode", "arch=compute_90,code=sm_90"]),
         ["-arch=ppu_15"],
     )
+    expect(
+        "NVIDIA arch no PPU arch serves selects nothing",
+        translate_nvcc_options(["-arch=sm_100"]),
+        [],
+    )
+    expect(
+        "NVIDIA arch between two PPU archs selects nothing",
+        translate_nvcc_options(["-arch=sm_88"]),
+        [],
+    )
 
     # -arch with -code
     expect(
@@ -1790,6 +1807,16 @@ def test_nvcc_flag_mapping(tmp):
         "gencode code before arch",
         translate_nvcc_options(["-gencode", 'code="sm_80,compute_80",arch=compute_80']),
         ["-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode code list before arch",
+        translate_nvcc_options(["-gencode", "code=sm_80,compute_80,arch=compute_80"]),
+        ["-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
+    )
+    expect(
+        "gencode code list before arch, quotes removed by the shell",
+        translate_nvcc_options('-gencode code="sm_80,compute_80",arch=compute_80 a.cu'),
+        ["a.cu", "-arch=ppu_10", "-arch=ppu_15", "-arch=vm_10"],
     )
     expect(
         "gencode arch and code lists",

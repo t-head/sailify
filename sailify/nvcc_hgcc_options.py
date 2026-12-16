@@ -12,6 +12,9 @@ Each option maps to a dict with keys:
                    comma (ppu-* targets take a single uint).
     default_value_mapping : policy for unmapped values: 'ignore' drops them;
                    absent → forwarded unchanged.
+    arch         : architecture option; 'architecture' (-arch), 'code' (-code)
+                   or 'generate-code' (-gencode). The values are not translated
+                   one by one: see PPU_ARCHS.
 
 value_map values follow nvcc's -Xptxas conventions: comma- or space-separated
 lists, an operand-taking key paired with a following bare value, and values
@@ -20,6 +23,7 @@ occurrence and rejects repeated scalar options, so each translated setting
 is emitted once with its final value.
 """
 
+import re
 import shlex
 
 NVCC_HGCC_OPTIONS: dict[str, dict] = {
@@ -202,9 +206,29 @@ NVCC_HGCC_OPTIONS: dict[str, dict] = {
     '--cudadevrt':                         {'short': '-cudadevrt',                          'needs_ignore': True,  'needs_value': True},
     '--no-hggc-embed-bc':                  {'short': '-no-hggc-embed-bc',                   'needs_ignore': True},
     '--options-file':                      {'short': '-optf',                               'needs_ignore': True,  'needs_value': True},
-    # -gencode re-targets the arch; callers pass --gpu-architecture instead.
-    '--generate-code':                     {'short': '-gencode',                            'needs_ignore': True,  'needs_value': True},
+
+    # ── Architecture options: combined into hgcc -arch= flags, see PPU_ARCHS ──
+    '--gpu-architecture':                 {'short': '-arch',                               'needs_value': True,   'arch': 'architecture'},
+    '--gpu-code':                         {'short': '-code',                               'needs_value': True,   'arch': 'code'},
+    '--generate-code':                    {'short': '-gencode',                            'needs_value': True,   'arch': 'generate-code'},
 }
+
+# PPU archs and the NVIDIA archs they serve. An NVIDIA arch number ('80' in
+# sm_80, '90a' in compute_90a) maps to the entry with the greatest 'lo' not
+# above it; 'real' is the hgcc arch for a real code (sm_), 'virtual' the one
+# for a virtual or LTO code (compute_, lto_).
+PPU_ARCHS: tuple = (
+    {'lo': 80, 'real': 'ppu_10', 'virtual': 'vm_10'},
+    {'lo': 89, 'real': 'ppu_15', 'virtual': 'vm_15'},
+)
+
+# Translated options that produce a single-arch output. With one of them the
+# command keeps a single arch: no extra arch from _EXTRA_ARCHS_FOR_CODE.
+_SINGLE_ARCH_OUTPUTS = frozenset({'-hgbin', '-llir', '-opt-bc', '-ltoir', '--ltoir'})
+
+# A real code that is also generated for other PPU archs when the command
+# embeds code for several archs.
+_EXTRA_ARCHS_FOR_CODE = {'sm_80': ('ppu_15',)}
 
 _NO_RULE = object()
 _OPTION_LOOKUP = None
@@ -320,6 +344,151 @@ def _translate_values(entry, values):
     return list(kept.values())
 
 
+def _arch_num(arch):
+    """'sm_90a' → '90a', or None when *arch* is not an NVIDIA arch."""
+    for prefix in ('sm_', 'compute_', 'lto_'):
+        if arch.startswith(prefix) and len(arch) > len(prefix):
+            return arch[len(prefix):]
+    return None
+
+
+def _arch_generation(num):
+    """Numeric generation of an arch number: '90a' → 90, '100f' → 100."""
+    digits = re.match(r'\d+', num) if num else None
+    return int(digits.group()) if digits else None
+
+
+def _ppu_arch(arch):
+    """The PPU_ARCHS entry serving the NVIDIA arch *arch*, or None."""
+    generation = _arch_generation(_arch_num(arch))
+    if generation is None:
+        return None
+    return max((ppu for ppu in PPU_ARCHS if generation >= ppu['lo']),
+               key=lambda ppu: ppu['lo'], default=None)
+
+
+def _ppu_arch_name(code):
+    """hgcc arch for an nvcc code: the real arch for sm_, the virtual arch
+    for compute_ and lto_. None when no PPU arch serves the code."""
+    ppu = _ppu_arch(code)
+    if ppu is None:
+        return None
+    return ppu['real'] if code.startswith('sm_') else ppu['virtual']
+
+
+def _gencode_list(text):
+    """One arch= or code= value of -gencode: 'sm_80', '[sm_80,compute_80]'
+    or '"sm_80,compute_80"' → the list of archs."""
+    if len(text) >= 2 and (text[0], text[-1]) in (('"', '"'), ('[', ']')):
+        text = text[1:-1]
+    return [item for item in text.split(',') if item]
+
+
+def _parse_gencode(value):
+    """nvcc -gencode value → (virtual arch, code) pairs. arch= and code= may
+    come in either order and each may be a list. Empty when malformed."""
+    depth = 0
+    quoted = False
+    separator = -1
+    for i, ch in enumerate(value):
+        if ch == '"':
+            quoted = not quoted
+        elif not quoted:
+            if ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+            elif ch == ',' and depth == 0:
+                separator = i
+                break
+    if separator < 0:
+        return []
+    fields = {}
+    for part in (value[:separator], value[separator + 1:]):
+        if len(part) >= 2 and part[0] == part[-1] == '"':
+            part = part[1:-1]
+        for key in ('arch', 'code'):
+            if part.startswith(key + '='):
+                fields[key] = part[len(key) + 1:]
+    if 'arch' not in fields or 'code' not in fields:
+        return []
+    return [(arch, code)
+            for arch in _gencode_list(fields['arch'])
+            for code in _gencode_list(fields['code'])]
+
+
+def _translate_arch(arch, codes, gencodes, tokens, out):
+    """The hgcc -arch= flags (and -dlto) for the architecture options.
+
+    The last -arch wins and combines with every -code; -gencode contributes
+    (virtual arch, code) pairs. Each PPU arch is emitted once. An NVIDIA
+    arch no PPU arch serves selects nothing, so hgcc falls back to its
+    default. -arch=native and names of PPU archs are forwarded as given.
+    _SINGLE_ARCH_OUTPUTS in *out* keeps the command to a single arch: the
+    extra archs of _EXTRA_ARCHS_FOR_CODE are then left out.
+
+    Raises ValueError for the combinations nvcc rejects.
+    """
+    ppu_names = {name for ppu in PPU_ARCHS for name in (ppu['real'], ppu['virtual'])}
+    if arch in ppu_names or arch == 'native':
+        return ['-arch=' + arch]
+    if not arch and not codes and not gencodes:
+        return []
+    single_arch = any(arg in _SINGLE_ARCH_OUTPUTS for arg in out)
+    if codes and not arch:
+        raise ValueError('nvcc fatal   : -arch option not specified')
+    if codes and not arch.startswith('compute_'):
+        raise ValueError("nvcc fatal   : Value of -arch option ('%s') "
+                         "must be a virtual code architecture" % arch)
+
+    pairs = set(gencodes)
+    if arch in ('all', 'all-major') and not codes:
+        # every PPU arch, from its first NVIDIA arch as virtual and real
+        pairs.update(('compute_%d' % ppu['lo'], 'sm_%d' % ppu['lo'])
+                     for ppu in PPU_ARCHS)
+    elif arch and codes:
+        pairs.update((arch, code) for code in codes)
+    elif arch:
+        num = _arch_num(arch)
+        pairs.add((arch, arch) if arch.startswith('compute_') or num is None
+                  else ('compute_' + num, arch))
+
+    for virtual, code in pairs:
+        if not virtual.startswith('compute_'):
+            continue
+        arch_generation = _arch_generation(_arch_num(virtual))
+        code_generation = _arch_generation(_arch_num(code))
+        if arch_generation is not None and code_generation is not None \
+                and arch_generation > code_generation:
+            raise ValueError("nvcc fatal   : Incompatible code generation "
+                             "requested: arch='%s', code='%s'" % (virtual, code))
+
+    if any(token in ('-ptx', '--ptx') for token in tokens):
+        # hgcc needs a real arch besides the virtual one to produce the
+        # final output of -ptx.
+        pairs |= {(virtual, 'sm_' + _arch_num(code))
+                  for virtual, code in pairs if code.startswith('compute_')}
+
+    skip_virtual = any(token in ('--no-hggc-embed-bc', '-no-hggc-embed-bc')
+                       for token in tokens)
+    hgcc_arches = set()
+    dlto = False
+    for _, code in pairs:
+        if skip_virtual and code.startswith('compute_'):
+            continue
+        if code.startswith('lto_'):
+            dlto = True
+        name = _ppu_arch_name(code)
+        if name:
+            hgcc_arches.add(name)
+        if not single_arch:
+            hgcc_arches.update(_EXTRA_ARCHS_FOR_CODE.get(code, ()))
+    args = ['-arch=' + name for name in sorted(hgcc_arches)]
+    if dlto:
+        args.append('-dlto')
+    return args
+
+
 def translate_nvcc_options(options):
     """Translate an nvcc compile-option string (or argv list) to hgcc args.
 
@@ -329,6 +498,9 @@ def translate_nvcc_options(options):
     pair per element. Options without a value_map are forwarded raw;
     needs_ignore options drop with their value; unmapped options pass
     through unchanged.
+
+    The architecture options (-arch, -code, -gencode) are combined into
+    hgcc -arch= flags as described for PPU_ARCHS.
 
     Returns the hgcc argument list.
     """
@@ -342,6 +514,9 @@ def translate_nvcc_options(options):
     out = []
     collected = []  # (entry, mapped) in first-seen order
     values_by_entry = {}
+    arch = ''  # last --gpu-architecture
+    codes = set()  # every --gpu-code
+    gencodes = set()  # (virtual arch, code) from every --generate-code
     i = 0
     n = len(tokens)
     while i < n:
@@ -365,11 +540,12 @@ def translate_nvcc_options(options):
                 i += 1
             continue
 
+        kind = entry.get('arch')
         map_to = entry.get('map_to')
-        if map_to is None:
+        if map_to is None and kind is None:
             i += 1
             continue
-        mapped = map_to if isinstance(map_to, list) else [map_to]
+        mapped = [] if map_to is None else map_to if isinstance(map_to, list) else [map_to]
 
         if not entry.get('needs_value'):
             out.extend(mapped)
@@ -385,6 +561,15 @@ def translate_nvcc_options(options):
                 break
             value = tokens[i]
             i += 1
+
+        if kind:
+            if kind == 'architecture':
+                arch = value
+            elif kind == 'code':
+                codes.update(code for code in value.split(',') if code)
+            else:
+                gencodes.update(_parse_gencode(value))
+            continue
 
         if entry.get('value_map'):
             # a bare operand-taking key pairs with the value that follows it
@@ -405,4 +590,5 @@ def translate_nvcc_options(options):
         for t in _translate_values(entry, values_by_entry[id(entry)]):
             out.extend(mapped)
             out.append(t)
+    out.extend(_translate_arch(arch, codes, gencodes, tokens, out))
     return out

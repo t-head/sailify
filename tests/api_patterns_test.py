@@ -1661,9 +1661,9 @@ def test_nvcc_flag_mapping(tmp):
         [],
     )
 
-    # Architecture options: NVIDIA archs map to PPU archs (sm_80..sm_88 ->
-    # ppu_10/vm_10, sm_89 and later -> ppu_15/vm_15); without any of them
-    # nothing is added
+    # Architecture options: NVIDIA archs map to PPU archs (sm_80..sm_87 ->
+    # ppu_10/vm_10, sm_89 -> ppu_15/vm_15, sm_90 -> ppu_17/vm_17); without
+    # any of them nothing is added
     expect(
         "no architecture option adds nothing",
         translate_nvcc_options(["-c", "a.cu"]),
@@ -1677,12 +1677,12 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "arch real",
         translate_nvcc_options(["-arch=sm_90"]),
-        ["-arch=ppu_15"],
+        ["-arch=ppu_17"],
     )
     expect(
         "arch real with arch-specific suffix",
         translate_nvcc_options(["-arch", "sm_90a", "a.cu"]),
-        ["a.cu", "-arch=ppu_15"],
+        ["a.cu", "-arch=ppu_17"],
     )
     expect(
         "arch virtual",
@@ -1690,9 +1690,19 @@ def test_nvcc_flag_mapping(tmp):
         ["-arch=vm_15"],
     )
     expect(
+        "arch virtual of the newest arch",
+        translate_nvcc_options(["--gpu-architecture=compute_90"]),
+        ["-arch=vm_17"],
+    )
+    expect(
         "arch virtual with arch-specific suffix",
         translate_nvcc_options(["-arch=compute_90a"]),
-        ["-arch=vm_15"],
+        ["-arch=vm_17"],
+    )
+    expect(
+        "arch sm_89 targets ppu_15",
+        translate_nvcc_options(["-arch=sm_89"]),
+        ["-arch=ppu_15"],
     )
     expect(
         "arch sm_86 targets ppu_10",
@@ -1712,12 +1722,13 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "arch=all selects every PPU arch once",
         translate_nvcc_options(["-arch=all", "-c", "a.cu", "-o", "a.o"]),
-        ["-c", "a.cu", "-o", "a.o", "-arch=ppu_10", "-arch=ppu_15"],
+        ["-c", "a.cu", "-o", "a.o",
+         "-arch=ppu_10", "-arch=ppu_15", "-arch=ppu_17"],
     )
     expect(
         "arch=all-major behaves like all",
         translate_nvcc_options(["-arch=all-major"]),
-        ["-arch=ppu_10", "-arch=ppu_15"],
+        ["-arch=ppu_10", "-arch=ppu_15", "-arch=ppu_17"],
     )
     expect(
         "arch=native forwarded",
@@ -1726,13 +1737,13 @@ def test_nvcc_flag_mapping(tmp):
     )
     expect(
         "PPU arch names forwarded",
-        translate_nvcc_options(["-arch=ppu_15"]),
-        ["-arch=ppu_15"],
+        translate_nvcc_options(["-arch=ppu_17"]),
+        ["-arch=ppu_17"],
     )
     expect(
         "PPU virtual arch names forwarded",
-        translate_nvcc_options(["--gpu-architecture", "vm_10"]),
-        ["-arch=vm_10"],
+        translate_nvcc_options(["--gpu-architecture", "vm_17"]),
+        ["-arch=vm_17"],
     )
     expect(
         "unsupported NVIDIA arch selects nothing",
@@ -1742,7 +1753,7 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "mixed supported and unsupported archs",
         translate_nvcc_options(["-arch=sm_75", "-gencode", "arch=compute_90,code=sm_90"]),
-        ["-arch=ppu_15"],
+        ["-arch=ppu_17"],
     )
     expect(
         "NVIDIA arch no PPU arch serves selects nothing",
@@ -1784,7 +1795,7 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "virtual arch with suffix compatible with same-generation code",
         translate_nvcc_options(["-arch=compute_90a", "-code=sm_90"]),
-        ["-arch=ppu_15"],
+        ["-arch=ppu_17"],
     )
 
     # -gencode list forms
@@ -1821,7 +1832,13 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "gencode arch and code lists",
         translate_nvcc_options(["-gencode", "arch=[compute_80,compute_89],code=[sm_89,sm_90]"]),
-        ["-arch=ppu_15"],
+        ["-arch=ppu_15", "-arch=ppu_17"],
+    )
+    expect(
+        "gencode of the two newest PPU archs",
+        translate_nvcc_options(["-gencode", "arch=compute_89,code=sm_89",
+                                 "-gencode", "arch=compute_90,code=[compute_90,sm_90]"]),
+        ["-arch=ppu_15", "-arch=ppu_17", "-arch=vm_17"],
     )
     expect(
         "gencode arch list with sm_80 code",
@@ -1854,7 +1871,7 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "ptx with a real arch",
         translate_nvcc_options(["-ptx", "-arch=sm_90"]),
-        ["-llir", "-arch=ppu_15"],
+        ["-llir", "-arch=ppu_17"],
     )
     expect(
         "ptx with a virtual arch adds the real arch",
@@ -1871,6 +1888,11 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "lto code",
         translate_nvcc_options(["-gencode", "arch=compute_90,code=lto_90"]),
+        ["-arch=vm_17", "-dlto"],
+    )
+    expect(
+        "lto code of ppu_15",
+        translate_nvcc_options(["-gencode", "arch=compute_89,code=lto_89"]),
         ["-arch=vm_15", "-dlto"],
     )
     expect(
@@ -1887,7 +1909,7 @@ def test_nvcc_flag_mapping(tmp):
     expect(
         "options-file architecture options",
         translate_nvcc_options(["-optf", archopts]),
-        ["-arch=ppu_15"],
+        ["-arch=ppu_17"],
     )
 
     # ignored flags, with and without values, long and short

@@ -222,7 +222,8 @@ NVCC_HGCC_OPTIONS: dict[str, dict] = {
 # for a virtual or LTO code (compute_, lto_).
 PPU_ARCHS: tuple = (
     {'nvidia': (80, 86, 87), 'real': 'ppu_10', 'virtual': 'vm_10'},
-    {'nvidia': (89, 90), 'real': 'ppu_15', 'virtual': 'vm_15'},
+    {'nvidia': (89,), 'real': 'ppu_15', 'virtual': 'vm_15'},
+    {'nvidia': (90,), 'real': 'ppu_17', 'virtual': 'vm_17'},
 )
 
 # Translated options that produce a single-arch output. With one of them the

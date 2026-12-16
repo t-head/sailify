@@ -25,6 +25,10 @@ is emitted once with its final value.
 
 import re
 import shlex
+import subprocess
+import threading
+
+from .ppu_sdk_version import _find_hgcc
 
 __all__ = ['NVCC_HGCC_OPTIONS', 'PPU_ARCHS', 'translate_nvcc_options']
 
@@ -220,11 +224,22 @@ NVCC_HGCC_OPTIONS: dict[str, dict] = {
 # variant suffix and its 'a' variant map alike; any other number maps to no
 # PPU arch. 'real' is the hgcc arch for a real code (sm_), 'virtual' the one
 # for a virtual or LTO code (compute_, lto_).
+# An arch is emitted only when the installed compiler lists it (see
+# _supported_ppu_archs); an older compiler that rejects the newest arch
+# keeps the arch set it accepts.
 PPU_ARCHS: tuple = (
     {'nvidia': (80, 86, 87), 'real': 'ppu_10', 'virtual': 'vm_10'},
     {'nvidia': (89,), 'real': 'ppu_15', 'virtual': 'vm_15'},
     {'nvidia': (90,), 'real': 'ppu_17', 'virtual': 'vm_17'},
 )
+
+# Arch names the installed hgcc accepts, from 'hgcc -arch-ls' and
+# 'hgcc -code-ls'; None when the compiler cannot be queried, in which case
+# every arch of PPU_ARCHS is emitted.
+_supported_ppu_archs_cache = None
+_supported_ppu_archs_queried = False
+_supported_ppu_archs_lock = threading.Lock()
+_PPU_ARCH_NAME_RE = re.compile(r'(?:ppu|vm)_\w+')
 
 # Translated options that produce a single-arch output. With one of them the
 # command keeps a single arch: no extra arch from _EXTRA_ARCHS_FOR_CODE.
@@ -375,13 +390,56 @@ def _ppu_arch(arch):
     return next((ppu for ppu in PPU_ARCHS if generation in ppu['nvidia']), None)
 
 
+def _query_supported_ppu_archs():
+    """The PPU arch names the installed hgcc lists ('-arch-ls' for virtual
+    archs, '-code-ls' for real ones); None when it lists nothing or cannot
+    be run."""
+    hgcc = _find_hgcc()
+    if not hgcc:
+        return None
+    names = set()
+    for option in ('-arch-ls', '-code-ls'):
+        try:
+            proc = subprocess.run([hgcc, option], capture_output=True,
+                                  text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        names.update(token for token in (proc.stdout or '').split()
+                     if _PPU_ARCH_NAME_RE.fullmatch(token))
+    return frozenset(names) or None
+
+
+def _supported_ppu_archs():
+    """The arch names the installed hgcc accepts, queried once per process;
+    None when the compiler cannot be queried."""
+    global _supported_ppu_archs_cache, _supported_ppu_archs_queried
+    # Hold the lock until the query has finished, so concurrent callers
+    # wait for the real result instead of querying again.
+    with _supported_ppu_archs_lock:
+        if not _supported_ppu_archs_queried:
+            _supported_ppu_archs_queried = True
+            _supported_ppu_archs_cache = _query_supported_ppu_archs()
+        return _supported_ppu_archs_cache
+
+
+def _compiler_accepts(name):
+    """Whether the installed hgcc accepts the PPU arch *name*; True for
+    every arch when the compiler cannot be queried."""
+    supported = _supported_ppu_archs()
+    return supported is None or name in supported
+
+
 def _ppu_arch_name(code):
     """hgcc arch for an nvcc code: the real arch for sm_, the virtual arch
-    for compute_ and lto_. None when no PPU arch serves the code."""
+    for compute_ and lto_. None when no PPU arch serves the code or the
+    installed compiler does not accept the arch."""
     ppu = _ppu_arch(code)
     if ppu is None:
         return None
-    return ppu['real'] if code.startswith('sm_') else ppu['virtual']
+    name = ppu['real'] if code.startswith('sm_') else ppu['virtual']
+    return name if _compiler_accepts(name) else None
 
 
 def _gencode_list(text):
@@ -431,9 +489,10 @@ def _translate_arch(arch, codes, gencodes, tokens, out):
     """The hgcc -arch= flags (and -dlto) for the architecture options.
 
     The last -arch wins and combines with every -code; -gencode contributes
-    (virtual arch, code) pairs. Each PPU arch is emitted once. An NVIDIA
-    arch no PPU arch serves selects nothing, so hgcc falls back to its
-    default. -arch=native and names of PPU archs are forwarded as given.
+    (virtual arch, code) pairs. Each PPU arch the installed compiler
+    accepts is emitted once. An NVIDIA arch no PPU arch serves, or whose
+    PPU arch the compiler rejects, selects nothing, so hgcc falls back to
+    its default. -arch=native and names of PPU archs are forwarded as given.
     _SINGLE_ARCH_OUTPUTS in *out* keeps the command to a single arch: the
     extra archs of _EXTRA_ARCHS_FOR_CODE are then left out.
 
@@ -492,7 +551,8 @@ def _translate_arch(arch, codes, gencodes, tokens, out):
         if name:
             hgcc_arches.add(name)
         if not single_arch:
-            hgcc_arches.update(_EXTRA_ARCHS_FOR_CODE.get(code, ()))
+            hgcc_arches.update(extra for extra in _EXTRA_ARCHS_FOR_CODE.get(code, ())
+                               if _compiler_accepts(extra))
     args = ['-arch=' + name for name in sorted(hgcc_arches)]
     if dlto:
         args.append('-dlto')
@@ -510,7 +570,8 @@ def translate_nvcc_options(options):
     through unchanged.
 
     The architecture options (-arch, -code, -gencode) are combined into
-    hgcc -arch= flags as described for PPU_ARCHS.
+    hgcc -arch= flags as described for PPU_ARCHS, leaving out the archs the
+    installed compiler does not accept.
 
     Returns the hgcc argument list.
     """

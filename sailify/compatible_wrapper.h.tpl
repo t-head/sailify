@@ -104,6 +104,8 @@
       #define COMPATIBLE_ARCH 800
     #elif __HGGC_ARCH__ == 150
       #define COMPATIBLE_ARCH 890
+    #elif __HGGC_ARCH__ == 170
+      #define COMPATIBLE_ARCH 900
     #else
       #define COMPATIBLE_ARCH __HGGC_ARCH__
     #endif

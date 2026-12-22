@@ -60,7 +60,7 @@ sailify --config-json config.json
 | `--cusparse-version` | cuSPARSE version |
 | `--cusolver-version` | cuSOLVER version |
 | `--cudnn-version` | cuDNN version |
-| `--nccl-version` | NCCL version |
+| `--nccl-version` | NCCL version (defaults from detected PCCL version when omitted) |
 | `--video-version` | Video Codec SDK version |
 | `--cupti-version` | CUPTI API version number |
 | `--npp-version` | NPP version |
@@ -70,7 +70,12 @@ sailify --config-json config.json
 When no `--*-version` option is given, the `COMPATIBLE_*` defaults follow the
 detected hggcrt Runtime API version: `Runtime API version vN` from
 `hgcc --version`, else an `hggcrt_version:vN` line in `$PPU_PATH/VERSION.txt`,
-else v3.
+else v3. When `--nccl-version` is omitted and a PCCL header is found, the NCCL
+default follows the detected PCCL version instead (PCCL 2.3 defaults to NCCL
+2.30.4; older PCCL keeps 2.27.3). PCCL is a standalone package; `pccl.h` is
+looked up under `PCCL_HOME`/`PCCL_PATH`/`PCCL_ROOT`, the PPU SDK include tree
+(older SDKs bundle it), and `/usr/local/pccl`. PCCL API mappings are gated on
+the detected PCCL version independently of the PPU SDK version.
 
 ### Python API
 

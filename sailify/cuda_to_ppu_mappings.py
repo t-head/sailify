@@ -4483,6 +4483,12 @@ CUDA_IDENTIFIER_MAP = collections.OrderedDict([
     ("cuda::thread_scope_system", "hggc::thread_scope_system"),
     ("cuda::thread_scope_device", "hggc::thread_scope_device"),
     ("cuda::thread_scope_block", "hggc::thread_scope_block"),
+    ("cuda::memory_order_relaxed", "hggc::memory_order_relaxed"),
+    ("cuda::memory_order_consume", "hggc::memory_order_consume"),
+    ("cuda::memory_order_acquire", "hggc::memory_order_acquire"),
+    ("cuda::memory_order_release", "hggc::memory_order_release"),
+    ("cuda::memory_order_acq_rel", "hggc::memory_order_acq_rel"),
+    ("cuda::memory_order_seq_cst", "hggc::memory_order_seq_cst"),
     ("cuda::experimental", "hggc::experimental"),
     ("__NV_ATOMIC_RELAXED", "__ATOMIC_RELAXED"),
     ("__NV_ATOMIC_CONSUME", "__ATOMIC_CONSUME"),
@@ -13907,6 +13913,57 @@ CUDA_IDENTIFIER_MAP = collections.OrderedDict([
     ("cudaVersion", "hggcVersion"),
 ])
 
+# NCCL / PCCL host and device API additions exposed from PCCL 2.3.0
+# (packaged outside the PPU SDK include tree).  Kept in separate groups
+# because PCCL is versioned independently from the PPU SDK.
+PCCL_2_3_IDENTIFIER_MAP = collections.OrderedDict([
+    ("ncclComm", "pcclComm"),
+    ("ncclCommGetUniqueId", "pcclCommGetUniqueId"),
+    ("ncclCommGrow", "pcclCommGrow"),
+    ("ncclCommMemStat_t", "pcclCommMemStat_t"),
+    ("ncclCommMemStats", "pcclCommMemStats"),
+    ("ncclCommResume", "pcclCommResume"),
+    ("ncclCommRevoke", "pcclCommRevoke"),
+    ("ncclCommSuspend", "pcclCommSuspend"),
+    ("ncclCoopCta", "pcclCoopCta"),
+    ("ncclDevComm", "pcclDevComm"),
+    ("ncclDevCommCreate", "pcclDevCommCreate"),
+    ("ncclDevCommDestroy", "pcclDevCommDestroy"),
+    ("ncclDevCommRequirements", "pcclDevCommRequirements"),
+    ("ncclGetLsaMultimemDevicePointer", "pcclGetLsaMultimemDevicePointer"),
+    ("ncclGetLsaPointer", "pcclGetLsaPointer"),
+    ("ncclGetPeerDevicePointer", "pcclGetPeerDevicePointer"),
+    ("ncclLsaBarrierSession", "pcclLsaBarrierSession"),
+    ("ncclLsaReduceSum", "pcclLsaReduceSum"),
+    ("ncclMaxRedOp", "pcclMaxRedOp"),
+    ("ncclMultimemReduceSum", "pcclMultimemReduceSum"),
+    ("ncclPutSignal", "pcclPutSignal"),
+    ("ncclSignal", "pcclSignal"),
+    ("ncclStatGpuMemPersist", "pcclStatGpuMemPersist"),
+    ("ncclStatGpuMemSuspend", "pcclStatGpuMemSuspend"),
+    ("ncclStatGpuMemSuspended", "pcclStatGpuMemSuspended"),
+    ("ncclStatGpuMemTotal", "pcclStatGpuMemTotal"),
+    ("ncclTeamLsa", "pcclTeamLsa"),
+    ("ncclWaitSignal", "pcclWaitSignal"),
+    ("ncclWaitSignalDesc_t", "pcclWaitSignalDesc_t"),
+    ("ncclWinGetUserPtr", "pcclWinGetUserPtr"),
+    ("ncclWindow_vidmem", "pcclWindow_vidmem"),
+    ("NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER", "PCCL_DEV_COMM_REQUIREMENTS_INITIALIZER"),
+    ("NCCL_REVOKE_DEFAULT", "PCCL_REVOKE_DEFAULT"),
+    ("NCCL_SUFFIX", "PCCL_SUFFIX"),
+    ("NCCL_SUSPEND_MEM", "PCCL_SUSPEND_MEM"),
+    ("NCCL_WIN_REQUIRED_ALIGNMENT", "PCCL_WIN_REQUIRED_ALIGNMENT"),
+    ("NCCL_WIN_STRICT_ORDERING", "PCCL_WIN_STRICT_ORDERING"),
+])
+
+PCCL_2_3_INCLUDE_MAP = collections.OrderedDict([
+    ("nccl_device.h", "pccl_device.h"),
+])
+
+PCCL_2_3_INCLUDE_PREFIX_MAP = collections.OrderedDict([
+    ("nccl_device/", "pccl_device/"),
+])
+
 PPU_SDK_2_2_IDENTIFIER_MAP = collections.OrderedDict([
     ("__NV_THREAD_SCOPE_THREAD", "__HG_THREAD_SCOPE_THREAD"),
     ("__NV_THREAD_SCOPE_BLOCK", "__HG_THREAD_SCOPE_BLOCK"),
@@ -13936,6 +13993,15 @@ PPU_SDK_VERSION_MAPPINGS = (
     ("include", (2, 3, 0), PPU_SDK_2_3_RENAME_MAP),
     ("include_prefix", (2, 3, 0), PPU_SDK_2_3_INCLUDE_PREFIX_MAP),
     ("namespace", (2, 3, 0), PPU_SDK_2_3_NAMESPACE_MAP),
+)
+
+# PCCL releases are versioned independently from the PPU SDK, so their
+# mappings are gated on the detected PCCL version instead of
+# PPU_SDK_VERSION.
+PCCL_VERSION_MAPPINGS = (
+    ("identifier", (2, 3, 0), PCCL_2_3_IDENTIFIER_MAP),
+    ("include", (2, 3, 0), PCCL_2_3_INCLUDE_MAP),
+    ("include_prefix", (2, 3, 0), PCCL_2_3_INCLUDE_PREFIX_MAP),
 )
 
 CUDA_SPECIAL_MAP = collections.OrderedDict([

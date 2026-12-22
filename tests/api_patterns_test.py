@@ -57,21 +57,114 @@ def test_pytorch_codegen_string_conversion():
         "auto s = getStreamFromExternalMasqueradingAsCUDA();",
         "std::string msg = \"CUDA driver error: \";",
     ]
-    from sailify.cuda_to_ppu_mappings import PPU_SDK_VERSION_MAPPINGS
+    from sailify.cuda_to_ppu_mappings import (
+        PCCL_VERSION_MAPPINGS,
+        PPU_SDK_VERSION_MAPPINGS,
+    )
 
-    for kind, _, mapping in PPU_SDK_VERSION_MAPPINGS:
-        if kind == "identifier":
-            for src in mapping:
-                if rx.match(src + ";") is None or src not in _PPU_MAP:
-                    failures.append(src + " missing entry in codegen map/trie")
-                # Versioned keys pass through below their threshold unless
-                # the base map already maps them (then the versioned
-                # lookup overrides it above the threshold).
-                if _PPU_MAP.get(src) == src:
-                    untouched.append(src + ";")
+    for registry in (PPU_SDK_VERSION_MAPPINGS, PCCL_VERSION_MAPPINGS):
+        for kind, _, mapping in registry:
+            if kind == "identifier":
+                for src in mapping:
+                    if rx.match(src + ";") is None or src not in _PPU_MAP:
+                        failures.append(src + " missing entry in codegen map/trie")
+                    # Versioned keys pass through below their threshold unless
+                    # the base map already maps them (then the versioned
+                    # lookup overrides it above the threshold).
+                    if _PPU_MAP.get(src) == src:
+                        untouched.append(src + ";")
     for src in untouched:
         if sailify_str(src) != src:
             failures.append(src + " should stay untouched")
+    return failures
+
+
+def test_pccl_version_detection_and_defaults(tmp):
+    import sailify.ppu_sdk_version as pv
+    import sailify.sailify_python as sp
+
+    failures = []
+    root = os.path.join(tmp, "fake_pccl")
+    include = os.path.join(root, "include")
+    os.makedirs(include, exist_ok=True)
+    pccl_h = os.path.join(include, "pccl.h")
+    with open(pccl_h, "w") as fh:
+        fh.write("#define PCCL_MAJOR 2\n#define PCCL_MINOR 3\n#define PCCL_PATCH 0\n")
+    with patch.dict(os.environ, {"PCCL_HOME": root}):
+        if pv.detect_pccl_version() != (2, 3, 0):
+            failures.append("detect_pccl_version did not parse fake pccl.h")
+    with patch.object(pv, "_find_pccl_header", return_value=None):
+        if pv.detect_pccl_version() is not None:
+            failures.append("detect_pccl_version should return None without pccl.h")
+
+    # A symlinked hgcc must resolve to the real SDK installation.
+    sdk_root = os.path.join(tmp, "fake_sdk")
+    sdk_include = os.path.join(sdk_root, "include")
+    os.makedirs(sdk_include, exist_ok=True)
+    with open(os.path.join(sdk_include, "pccl.h"), "w") as fh:
+        fh.write("#define PCCL_MAJOR 2\n#define PCCL_MINOR 3\n#define PCCL_PATCH 0\n")
+    sdk_bin = os.path.join(sdk_root, "bin")
+    os.makedirs(sdk_bin, exist_ok=True)
+    real_hgcc = os.path.join(sdk_bin, "hgcc")
+    with open(real_hgcc, "w") as fh:
+        fh.write("")
+    wrapper_dir = os.path.join(tmp, "wrapper_bin")
+    os.makedirs(wrapper_dir, exist_ok=True)
+    hgcc_link = os.path.join(wrapper_dir, "hgcc")
+    os.symlink(real_hgcc, hgcc_link)
+    clean_env = {k: v for k, v in os.environ.items()
+                 if k not in ("PCCL_HOME", "PCCL_PATH", "PCCL_ROOT",
+                              "PPU_SDK", "PPU_HOME", "PPU_PATH")}
+    with patch.dict(os.environ, clean_env, clear=True), \
+            patch.object(pv, "_find_hgcc", return_value=hgcc_link), \
+            patch.object(pv, "_PCCL_DEFAULT_HOME", os.path.join(tmp, "missing")):
+        if pv.detect_pccl_version() != (2, 3, 0):
+            failures.append("symlinked hgcc should locate the real SDK pccl.h")
+
+    # NCCL_HOME belongs to the wrapper layout, not standalone PCCL installs.
+    with patch.dict(os.environ, {
+            "NCCL_HOME": os.path.join(root, "nccl_wrapper"),
+    }, clear=True), \
+            patch.object(pv, "_find_hgcc", return_value=None), \
+            patch.object(pv, "_PCCL_DEFAULT_HOME", os.path.join(tmp, "missing")):
+        if pv.detect_pccl_version() is not None:
+            failures.append("NCCL_HOME must not be used for PCCL detection")
+
+    def header(version_config=None, pccl_version=None):
+        return sp._generate_compat_wrapper_header(
+            version_config=version_config, ppu_sdk_version=(2, 3, 0),
+            runtime_api_version=3, pccl_version=pccl_version)
+
+    def check_nccl(content, label, version, parts):
+        vals = {"COMPATIBLE_NCCL_VERSION": version,
+                "COMPATIBLE_NCCL_MAJOR": parts[0],
+                "COMPATIBLE_NCCL_MINOR": parts[1],
+                "COMPATIBLE_NCCL_PATCH": parts[2]}
+        for name, value in vals.items():
+            pat = r"#define\s+%s\s+%d\b" % (name, value)
+            if not re.search(pat, content):
+                failures.append("%s: missing %s=%d" % (label, name, value))
+
+    with patch.object(sp, "detect_pccl_version", return_value=(2, 3, 0)):
+        check_nccl(header(), "PCCL 2.3 default", 23004, (2, 30, 4))
+        with patch.object(
+            sp, "detect_pccl_version",
+            side_effect=AssertionError("explicit nccl version must skip detection"),
+        ):
+            check_nccl(header({"nccl": "2.27.3"}), "explicit --nccl-version",
+                       22703, (2, 27, 3))
+    with patch.object(
+        sp, "detect_pccl_version",
+        side_effect=AssertionError("explicit pccl version must skip detection"),
+    ):
+        check_nccl(header(pccl_version=(2, 3, 0)), "explicit PCCL 2.3",
+                   23004, (2, 30, 4))
+        check_nccl(header(pccl_version=(2, 2, 2)), "explicit PCCL 2.2",
+                   22703, (2, 27, 3))
+    with patch.object(sp, "detect_pccl_version", return_value=(2, 2, 2)):
+        check_nccl(header(), "PCCL 2.2 default", 22703, (2, 27, 3))
+    with patch.object(sp, "detect_pccl_version", return_value=None):
+        check_nccl(header(), "unknown PCCL default", 22703, (2, 27, 3))
     return failures
 
 
@@ -393,24 +486,40 @@ def test_sdk_version_mapping_registry():
         ("include_prefix", (2, 3, 0), mappings.PPU_SDK_2_3_INCLUDE_PREFIX_MAP),
         ("namespace", (2, 3, 0), mappings.PPU_SDK_2_3_NAMESPACE_MAP),
     )
+    pccl_groups = (
+        ("identifier", (2, 3, 0), mappings.PCCL_2_3_IDENTIFIER_MAP),
+        ("include", (2, 3, 0), mappings.PCCL_2_3_INCLUDE_MAP),
+        ("include_prefix", (2, 3, 0), mappings.PCCL_2_3_INCLUDE_PREFIX_MAP),
+    )
     if mappings.PPU_SDK_VERSION_MAPPINGS != groups:
         failures.append("SDK registry must contain the seven versioned mapping groups")
-    snapshots = [dict(mapping) for _, _, mapping in groups]
+    if mappings.PCCL_VERSION_MAPPINGS != pccl_groups:
+        failures.append("PCCL registry must contain the three versioned mapping groups")
+    all_groups = groups + pccl_groups
+    snapshots = [dict(mapping) for _, _, mapping in all_groups]
     with patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)) as detect:
         for version in _SDK_VERSIONS + _SDK_SWITCH_VERSIONS:
-            for kind in ("identifier", "identifier_prefix", "include",
-                         "include_prefix", "namespace"):
-                expected = {}
-                for group_kind, minimum, mapping in groups:
-                    if kind == group_kind and version is not None and version >= minimum:
-                        expected.update(mapping)
-                got = sp._get_versioned_mappings(kind, version)
-                if got != expected:
-                    failures.append("registry %s version=%r: %r != %r" %
-                                    (kind, version, got, expected))
+            for pccl_version in (None, (2, 2, 2), (2, 3, 0)):
+                for kind in ("identifier", "identifier_prefix", "include",
+                             "include_prefix", "namespace"):
+                    expected = {}
+                    for group_kind, minimum, mapping in groups:
+                        if (kind == group_kind and version is not None
+                                and version >= minimum):
+                            expected.update(mapping)
+                    for group_kind, minimum, mapping in pccl_groups:
+                        if (kind == group_kind and pccl_version is not None
+                                and pccl_version >= minimum):
+                            expected.update(mapping)
+                    got = sp._get_versioned_mappings(
+                        kind, version, pccl_version=pccl_version)
+                    if got != expected:
+                        failures.append(
+                            "registry %s sdk=%r pccl=%r: %r != %r" %
+                            (kind, version, pccl_version, got, expected))
         if detect.called:
             failures.append("mapping resolver called version detector")
-    if snapshots != [dict(mapping) for _, _, mapping in groups]:
+    if snapshots != [dict(mapping) for _, _, mapping in all_groups]:
         failures.append("mapping resolution mutated registry data")
     return failures
 
@@ -484,6 +593,113 @@ def test_sdk222_erf_direct(tmp):
             failures.append(label + ": versioned names/includes/boundaries/idempotence mismatch")
         if detect.called:
             failures.append(label + ": direct preprocessor called version detector")
+    return failures
+
+
+def test_pccl23_api_mappings(tmp):
+    import sailify.sailify_python as sp
+
+    failures = []
+    source = (
+        "#include <nccl_device.h>\n"
+        "#include <nccl_device/core.h>\n"
+        "#include \"mynccl_device/helper.h\"\n"
+        "ncclComm* comm;\n"
+        "ncclComm_t comm_t;\n"
+        "ncclCommRevoke(comm, NCCL_REVOKE_DEFAULT);\n"
+        "ncclCommGrow(comm, n, &id, rank, &newcomm, &cfg);\n"
+        "ncclCommGetUniqueId(comm, &id);\n"
+        "ncclCommSuspend(comm, NCCL_SUSPEND_MEM);\n"
+        "ncclCommResume(comm);\n"
+        "ncclCommMemStats(comm, ncclStatGpuMemSuspend, &v);\n"
+        "ncclPutSignal(buf, count, ncclFloat32, peer, win, off, 0, 0, 0, comm, stream);\n"
+        "ncclSignal(peer, 0, 0, 0, comm, stream);\n"
+        "ncclWaitSignal(1, &desc, comm, stream);\n"
+        "ncclWaitSignalDesc_t desc;\n"
+        "ncclWinGetUserPtr(comm, win, &ptr);\n"
+        "ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;\n"
+        "ncclDevCommCreate(comm, &reqs, &devcomm);\n"
+        "ncclDevCommDestroy(comm, &devcomm);\n"
+        "ncclLsaBarrierSession<ncclCoopCta> bar{coop, devcomm, "
+        "ncclTeamLsa(devcomm), devcomm.lsaBarrier, blockIdx.x};\n"
+        "bar.sync(coop, cuda::memory_order_acquire);\n"
+        "ncclLsaReduceSum(coop, win, 0, 0, cols, devcomm);\n"
+        "ncclMultimemReduceSum(coop, win, 0, 0, cols, devcomm.lsaMultimem);\n"
+        "ncclGetLsaPointer(win, 0, &p);\n"
+        "ncclGetPeerDevicePointer(win, 0, peer, &p);\n"
+        "ncclGetLsaMultimemDevicePointer(win, 0, &p);\n"
+        "NCCL_WIN_REQUIRED_ALIGNMENT; NCCL_WIN_STRICT_ORDERING; NCCL_SUFFIX;\n"
+        "ncclCommMemStat_t stat = ncclStatGpuMemPersist;\n"
+        "ncclWindow_vidmem* raw;\n"
+        "ncclWindow_t win;\n"
+    )
+    got23 = _sdk222_convert(sp, tmp, source, ppu_sdk_version=(2, 2, 2),
+                            pccl_version=(2, 3, 0))
+    again23 = _sdk222_convert(sp, tmp, got23, ppu_sdk_version=(2, 2, 2),
+                              pccl_version=(2, 3, 0))
+    if got23 != again23:
+        failures.append("PCCL 2.3 mappings are not idempotent")
+    wanted = [
+        "#include <pccl_device.h>",
+        "#include <pccl_device/core.h>",
+        "pcclComm* comm;",
+        "pcclComm_t comm_t;",
+        "pcclCommRevoke(comm, PCCL_REVOKE_DEFAULT);",
+        "pcclCommGrow(", "pcclCommGetUniqueId(",
+        "pcclCommSuspend(comm, PCCL_SUSPEND_MEM);",
+        "pcclCommResume(comm);",
+        "pcclCommMemStats(comm, pcclStatGpuMemSuspend, &v);",
+        "pcclPutSignal(buf, count, pcclFloat32, peer, win, off, 0, 0, 0, comm, stream);",
+        "pcclSignal(peer, 0, 0, 0, comm, stream);",
+        "pcclWaitSignal(1, &desc, comm, stream);",
+        "pcclWaitSignalDesc_t desc;",
+        "pcclWinGetUserPtr(comm, win, &ptr);",
+        "pcclDevCommRequirements reqs = PCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;",
+        "pcclDevCommCreate(comm, &reqs, &devcomm);",
+        "pcclDevCommDestroy(comm, &devcomm);",
+        "pcclLsaBarrierSession<pcclCoopCta> bar{coop, devcomm, "
+        "pcclTeamLsa(devcomm), devcomm.lsaBarrier, blockIdx.x};",
+        "bar.sync(coop, hggc::memory_order_acquire);",
+        "pcclLsaReduceSum(coop, win, 0, 0, cols, devcomm);",
+        "pcclMultimemReduceSum(coop, win, 0, 0, cols, devcomm.lsaMultimem);",
+        "pcclGetLsaPointer(win, 0, &p);",
+        "pcclGetPeerDevicePointer(win, 0, peer, &p);",
+        "pcclGetLsaMultimemDevicePointer(win, 0, &p);",
+        "PCCL_WIN_REQUIRED_ALIGNMENT; PCCL_WIN_STRICT_ORDERING; PCCL_SUFFIX;",
+        "pcclCommMemStat_t stat = pcclStatGpuMemPersist;",
+        "pcclWindow_vidmem* raw;",
+        "pcclWindow_t win;",
+    ]
+    for needle in wanted:
+        if needle not in got23:
+            failures.append("PCCL 2.3 output missing: " + needle)
+    if "#include \"mynccl_device/helper.h\"" not in got23:
+        failures.append("nccl_device/ prefix rewrite broke a project include")
+
+    # PCCL mappings follow the PCCL version independently of the SDK version.
+    got22 = _sdk222_convert(sp, tmp, source, ppu_sdk_version=(2, 3, 0),
+                            pccl_version=(2, 2, 2))
+    for needle in ("#include <nccl_device.h>", "ncclCommRevoke(",
+                   "ncclDevCommCreate(",
+                   "NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER",
+                   "ncclWindow_vidmem* raw;",
+                   "hggc::memory_order_acquire);"):
+        if needle not in got22:
+            failures.append("SDK 2.3 / PCCL 2.2 output missing: " + needle)
+    for needle in ("#include <pccl_device.h>", "pcclCommRevoke(",
+                   "pcclDevCommCreate("):
+        if needle in got22:
+            failures.append("PCCL 2.3 mapping leaked into PCCL 2.2 output: " + needle)
+
+    with patch.object(
+        sp, "detect_pccl_version",
+        side_effect=AssertionError("direct preprocessor called PCCL detector"),
+    ):
+        got_no_pccl = _sdk222_convert(sp, tmp, source, ppu_sdk_version=(2, 3, 0))
+    for needle in ("#include <pccl_device.h>", "pcclCommRevoke(",
+                   "pcclDevCommCreate("):
+        if needle in got_no_pccl:
+            failures.append("PCCL 2.3 mapping leaked without PCCL version: " + needle)
     return failures
 
 
@@ -2176,6 +2392,7 @@ def main(argv):
         for name, fn in [
             ("pytorch_codegen_string_conversion", test_pytorch_codegen_string_conversion),
             ("pytorch_write_compat_wrapper_header", lambda: test_write_compat_wrapper_header(tmp)),
+            ("pccl_version_detection_and_defaults", lambda: test_pccl_version_detection_and_defaults(tmp)),
             ("sglang_jit_mirror_inplace", lambda: test_sglang_jit_mirror(tmp)),
             ("pytorch_cpp_extension_jit", lambda: test_pytorch_cpp_extension_jit(tmp)),
             ("jit_rerun_inject_recursion", lambda: test_jit_rerun_inject_recursion(tmp)),
@@ -2184,6 +2401,7 @@ def main(argv):
             ("sdk222_erf_direct", lambda: test_sdk222_erf_direct(tmp)),
             ("conditional_identifier_include_mask", lambda: test_conditional_identifier_include_mask(tmp)),
             ("sdk222_erf_entry_points", lambda: test_sdk222_erf_entry_points(tmp)),
+            ("pccl23_api_mappings", lambda: test_pccl23_api_mappings(tmp)),
             ("sdk23_include_version_matrix", test_sdk23_include_version_matrix),
             ("sdk23_sail_migration", lambda: test_sdk23_sail_migration(tmp)),
             ("include_next_conversion", lambda: test_include_next_conversion(tmp)),

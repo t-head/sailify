@@ -13913,10 +13913,9 @@ CUDA_IDENTIFIER_MAP = collections.OrderedDict([
     ("cudaVersion", "hggcVersion"),
 ])
 
-# NCCL / PCCL host and device API additions exposed from PPU_SDK 2.3
-# (PCCL 2.3.0).  Kept in separate groups because the PCCL headers are
-# packaged outside the PPU SDK include tree checked by
-# tests/mapping_integrity_test.py.
+# NCCL / PCCL host and device API additions exposed from PCCL 2.3.0
+# (packaged outside the PPU SDK include tree).  Kept in separate groups
+# because PCCL is versioned independently from the PPU SDK.
 PCCL_2_3_IDENTIFIER_MAP = collections.OrderedDict([
     ("ncclComm", "pcclComm"),
     ("ncclCommGetUniqueId", "pcclCommGetUniqueId"),
@@ -13959,6 +13958,9 @@ PCCL_2_3_IDENTIFIER_MAP = collections.OrderedDict([
 
 PCCL_2_3_INCLUDE_MAP = collections.OrderedDict([
     ("nccl_device.h", "pccl_device.h"),
+])
+
+PCCL_2_3_INCLUDE_PREFIX_MAP = collections.OrderedDict([
     ("nccl_device/", "pccl_device/"),
 ])
 
@@ -13999,6 +14001,7 @@ PPU_SDK_VERSION_MAPPINGS = (
 PCCL_VERSION_MAPPINGS = (
     ("identifier", (2, 3, 0), PCCL_2_3_IDENTIFIER_MAP),
     ("include", (2, 3, 0), PCCL_2_3_INCLUDE_MAP),
+    ("include_prefix", (2, 3, 0), PCCL_2_3_INCLUDE_PREFIX_MAP),
 )
 
 CUDA_SPECIAL_MAP = collections.OrderedDict([

@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 _SDK_ENV_VARS = ("PPU_SDK", "PPU_HOME")
 _VERSION_TXT_ENV_VARS = ("PPU_PATH",) + _SDK_ENV_VARS
-_PCCL_ENV_VARS = ("PCCL_PATH", "PCCL_HOME", "PCCL_ROOT")
+_PCCL_ENV_VARS = ("PCCL_HOME", "PCCL_PATH", "PCCL_ROOT")
 _PCCL_DEFAULT_HOME = "/usr/local/pccl"
 
 _HGCC_VERSION_RE = re.compile(r"Release version (\d+)\.(\d+)(?:\.(\d+))?")
@@ -160,9 +160,6 @@ def _pccl_header_candidates():
 
     for var in _PCCL_ENV_VARS:
         _add_root(os.environ.get(var), ("include", ""))
-    nccl_home = os.environ.get("NCCL_HOME")
-    if nccl_home:
-        _add_root(os.path.dirname(nccl_home.rstrip("/")), ("include",))
     sdk_roots = []
     for var in ("PPU_SDK", "PPU_HOME", "PPU_PATH"):
         root = os.environ.get(var)
@@ -170,6 +167,9 @@ def _pccl_header_candidates():
             sdk_roots.append(root)
     hgcc = _find_hgcc()
     if hgcc:
+        # Resolve symlinks so a wrapper or symlinked hgcc still points at
+        # the real SDK installation.
+        hgcc = os.path.realpath(hgcc)
         sdk_roots.append(os.path.dirname(os.path.dirname(hgcc)))
     for root in sdk_roots:
         _add_root(root, ("include", "targets/x86_64-linux/include"))
@@ -186,7 +186,12 @@ def _find_pccl_header():
 
 def detect_pccl_version():
     """Detect the installed PCCL version from its ``pccl.h``;
-    (major, minor, patch) or None."""
+    (major, minor, patch) or None.
+
+    PCCL ships as a standalone package under its own prefix (``PCCL_HOME``
+    from its envsetup) or in ``/usr/local/pccl``; older PPU SDKs also
+    bundled ``pccl.h`` in the SDK include tree.
+    """
     header = _find_pccl_header()
     if not header:
         log.info("PCCL header not found; PCCL version unknown")

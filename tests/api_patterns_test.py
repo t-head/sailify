@@ -90,12 +90,45 @@ def test_pccl_version_detection_and_defaults(tmp):
     pccl_h = os.path.join(include, "pccl.h")
     with open(pccl_h, "w") as fh:
         fh.write("#define PCCL_MAJOR 2\n#define PCCL_MINOR 3\n#define PCCL_PATCH 0\n")
-    with patch.dict(os.environ, {"PCCL_PATH": root}):
+    with patch.dict(os.environ, {"PCCL_HOME": root}):
         if pv.detect_pccl_version() != (2, 3, 0):
             failures.append("detect_pccl_version did not parse fake pccl.h")
     with patch.object(pv, "_find_pccl_header", return_value=None):
         if pv.detect_pccl_version() is not None:
             failures.append("detect_pccl_version should return None without pccl.h")
+
+    # A symlinked hgcc must resolve to the real SDK installation.
+    sdk_root = os.path.join(tmp, "fake_sdk")
+    sdk_include = os.path.join(sdk_root, "include")
+    os.makedirs(sdk_include, exist_ok=True)
+    with open(os.path.join(sdk_include, "pccl.h"), "w") as fh:
+        fh.write("#define PCCL_MAJOR 2\n#define PCCL_MINOR 3\n#define PCCL_PATCH 0\n")
+    sdk_bin = os.path.join(sdk_root, "bin")
+    os.makedirs(sdk_bin, exist_ok=True)
+    real_hgcc = os.path.join(sdk_bin, "hgcc")
+    with open(real_hgcc, "w") as fh:
+        fh.write("")
+    wrapper_dir = os.path.join(tmp, "wrapper_bin")
+    os.makedirs(wrapper_dir, exist_ok=True)
+    hgcc_link = os.path.join(wrapper_dir, "hgcc")
+    os.symlink(real_hgcc, hgcc_link)
+    clean_env = {k: v for k, v in os.environ.items()
+                 if k not in ("PCCL_HOME", "PCCL_PATH", "PCCL_ROOT",
+                              "PPU_SDK", "PPU_HOME", "PPU_PATH")}
+    with patch.dict(os.environ, clean_env, clear=True), \
+            patch.object(pv, "_find_hgcc", return_value=hgcc_link), \
+            patch.object(pv, "_PCCL_DEFAULT_HOME", os.path.join(tmp, "missing")):
+        if pv.detect_pccl_version() != (2, 3, 0):
+            failures.append("symlinked hgcc should locate the real SDK pccl.h")
+
+    # NCCL_HOME belongs to the wrapper layout, not standalone PCCL installs.
+    with patch.dict(os.environ, {
+            "NCCL_HOME": os.path.join(root, "nccl_wrapper"),
+    }, clear=True), \
+            patch.object(pv, "_find_hgcc", return_value=None), \
+            patch.object(pv, "_PCCL_DEFAULT_HOME", os.path.join(tmp, "missing")):
+        if pv.detect_pccl_version() is not None:
+            failures.append("NCCL_HOME must not be used for PCCL detection")
 
     def header(version_config=None, pccl_version=None):
         return sp._generate_compat_wrapper_header(
@@ -456,11 +489,12 @@ def test_sdk_version_mapping_registry():
     pccl_groups = (
         ("identifier", (2, 3, 0), mappings.PCCL_2_3_IDENTIFIER_MAP),
         ("include", (2, 3, 0), mappings.PCCL_2_3_INCLUDE_MAP),
+        ("include_prefix", (2, 3, 0), mappings.PCCL_2_3_INCLUDE_PREFIX_MAP),
     )
     if mappings.PPU_SDK_VERSION_MAPPINGS != groups:
         failures.append("SDK registry must contain the seven versioned mapping groups")
     if mappings.PCCL_VERSION_MAPPINGS != pccl_groups:
-        failures.append("PCCL registry must contain the two versioned mapping groups")
+        failures.append("PCCL registry must contain the three versioned mapping groups")
     all_groups = groups + pccl_groups
     snapshots = [dict(mapping) for _, _, mapping in all_groups]
     with patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)) as detect:
@@ -569,6 +603,7 @@ def test_pccl23_api_mappings(tmp):
     source = (
         "#include <nccl_device.h>\n"
         "#include <nccl_device/core.h>\n"
+        "#include \"mynccl_device/helper.h\"\n"
         "ncclComm* comm;\n"
         "ncclComm_t comm_t;\n"
         "ncclCommRevoke(comm, NCCL_REVOKE_DEFAULT);\n"
@@ -638,6 +673,8 @@ def test_pccl23_api_mappings(tmp):
     for needle in wanted:
         if needle not in got23:
             failures.append("PCCL 2.3 output missing: " + needle)
+    if "#include \"mynccl_device/helper.h\"" not in got23:
+        failures.append("nccl_device/ prefix rewrite broke a project include")
 
     # PCCL mappings follow the PCCL version independently of the SDK version.
     got22 = _sdk222_convert(sp, tmp, source, ppu_sdk_version=(2, 3, 0),

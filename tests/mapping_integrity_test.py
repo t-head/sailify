@@ -14,6 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
 from sailify.cuda_to_ppu_mappings import (  # noqa: E402
+    PCCL_2_3_IDENTIFIER_MAP,
+    PCCL_2_3_INCLUDE_MAP,
     PPU_SDK_2_3_IDENTIFIER_MAP,
     PPU_SDK_2_3_RENAME_MAP,
     PPU_SDK_2_3_INCLUDE_PREFIX_MAP,
@@ -24,6 +26,9 @@ IDENT = re.compile(r"^\w+$")
 _TOKEN_RE = re.compile(r"[A-Za-z_]\w*")
 _RELEASE_VER_RE = re.compile(r"Release version (\d+)\.(\d+)")
 _HGGCRT_VER_RE = re.compile(r"hggcrt_version\s*:\s*v(\d+)")
+_PCCL_VER_RE = re.compile(
+    r"^\s*#\s*define\s+PCCL_(MAJOR|MINOR|PATCH)\s+(\d+)", re.MULTILINE
+)
 
 
 def _sdk_runtime_api_version(ppu_sdk):
@@ -74,6 +79,61 @@ def _collect_header_tokens(roots):
                             tokens.update(_TOKEN_RE.findall(fh.read()))
                     except OSError:
                         pass
+    return tokens
+
+
+def _pccl_include_roots(sdk_roots):
+    roots = []
+    homes = [os.environ.get(v) for v in ("PCCL_PATH", "PCCL_HOME", "PCCL_ROOT")]
+    homes.append("/usr/local/pccl")
+    for home in homes:
+        if not home:
+            continue
+        for sub in ("include", ""):
+            cand = os.path.join(home, sub) if sub else home
+            if os.path.isfile(os.path.join(cand, "pccl.h")) and cand not in roots:
+                roots.append(cand)
+    for root in sdk_roots:
+        if os.path.isfile(os.path.join(root, "pccl.h")) and root not in roots:
+            roots.append(root)
+    return roots
+
+
+def _pccl_version(roots):
+    for root in roots:
+        header = os.path.join(root, "pccl.h")
+        if not os.path.isfile(header):
+            continue
+        try:
+            with open(header, errors="replace") as fh:
+                content = fh.read()
+        except OSError:
+            continue
+        parts = {m.group(1): int(m.group(2))
+                 for m in _PCCL_VER_RE.finditer(content)}
+        if all(k in parts for k in ("MAJOR", "MINOR", "PATCH")):
+            return (parts["MAJOR"], parts["MINOR"], parts["PATCH"])
+    return None
+
+
+def _collect_pccl_tokens(roots):
+    tokens = set()
+    for root in roots:
+        paths = [os.path.join(root, "pccl.h"),
+                 os.path.join(root, "pccl_device.h")]
+        devdir = os.path.join(root, "pccl_device")
+        if os.path.isdir(devdir):
+            for dirpath, _dirs, files in os.walk(devdir):
+                paths.extend(os.path.join(dirpath, f) for f in files
+                             if f.endswith((".h", ".hpp", ".cuh")))
+        for path in paths:
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, errors="replace") as fh:
+                    tokens.update(_TOKEN_RE.findall(fh.read()))
+            except OSError:
+                pass
     return tokens
 
 
@@ -143,6 +203,36 @@ def main():
             npass += 1
         else:
             failures.append(dest + " (missing directory)")
+
+    # PCCL-backed mappings resolve against the PCCL include tree, which is
+    # packaged separately from the PPU SDK headers and versioned separately.
+    pccl_roots = _pccl_include_roots(roots)
+    if not pccl_roots:
+        print("SKIP PCCL mapping checks (no PCCL headers found)")
+    elif (_pccl_version(pccl_roots) or (0, 0, 0)) < (2, 3, 0):
+        print("SKIP PCCL 2.3 mapping checks (PCCL version older than 2.3 "
+              "or unknown)")
+    else:
+        pccl_tokens = _collect_pccl_tokens(pccl_roots)
+        for dest in PCCL_2_3_IDENTIFIER_MAP.values():
+            if not IDENT.match(dest):
+                continue
+            checked += 1
+            if dest in pccl_tokens:
+                npass += 1
+            else:
+                failures.append(dest + " (missing in PCCL headers)")
+        for dest in PCCL_2_3_INCLUDE_MAP.values():
+            checked += 1
+            found = any(
+                os.path.isfile(os.path.join(r, dest))
+                or os.path.isdir(os.path.join(r, dest.rstrip("/")))
+                for r in pccl_roots
+            )
+            if found:
+                npass += 1
+            else:
+                failures.append(dest + " (missing in PCCL include tree)")
 
     for d in failures:
         print("FAIL integrity destination not in SDK headers: " + d)

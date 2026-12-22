@@ -25,12 +25,14 @@ from typing import Iterable, Iterator, Optional, Dict, List
 
 from .cuda_to_ppu_mappings import (
     CUDA_TO_PPU_MAPPINGS,
+    PCCL_VERSION_MAPPINGS,
     PPU_SDK_RUNTIME_MAPPINGS,
     PPU_SDK_VERSION_MAPPINGS,
 )
 from .unsupported_stubs import write_stubs_header
 from .ppu_sdk_version import (
     DEFAULT_RUNTIME_API_VERSION,
+    detect_pccl_version,
     detect_ppu_sdk_version,
     detect_runtime_api_version,
     format_version_string,
@@ -94,6 +96,32 @@ def _default_version_config(runtime_api_version):
     return DEFAULT_VERSION_CONFIG_V3
 
 
+# Compatible NCCL versions implied by installed PCCL releases.  Used as the
+# COMPATIBLE_NCCL_VERSION default when no explicit nccl version is given.
+_PCCL_COMPAT_NCCL_VERSIONS = (
+    ((2, 3, 0), "2.30.4"),
+)
+
+
+def _compatible_nccl_version_for_pccl(pccl_version=None):
+    if pccl_version is None:
+        pccl_version = detect_pccl_version()
+    if not pccl_version:
+        return None
+    normalized = (tuple(pccl_version) + (0, 0, 0))[:3]
+    matched = None
+    for min_pccl, nccl_version in _PCCL_COMPAT_NCCL_VERSIONS:
+        if normalized >= min_pccl:
+            matched = nccl_version
+    if matched:
+        log.info(
+            "Detected PCCL %s; defaulting COMPATIBLE_NCCL_VERSION to %s "
+            "(override with --nccl-version)",
+            format_version_string(normalized), matched,
+        )
+    return matched
+
+
 def _parse_version_string(version_str, encoding="cuda"):
     """Parse a version string like '13.0.0' into the encoded integer value."""
     if encoding == "raw":
@@ -129,15 +157,21 @@ def _parse_version_string(version_str, encoding="cuda"):
 
 
 def _generate_compat_wrapper_header(version_config=None, ppu_sdk_version=None,
-                                    runtime_api_version=None):
+                                    runtime_api_version=None, pccl_version=None):
     """Generate the content of compatible_wrapper.h with the given version config.
 
     *ppu_sdk_version* is a (major, minor[, patch]) tuple of the PPU SDK
     (detected by sailify or set via --ppu-sdk-version).  None means unknown
     and yields PPU_SDK_VERSION 0, i.e. the legacy fixup behavior.
     *runtime_api_version* (hggcrt vN) is baked in as PPU_SDK_HGGCRT_VERSION.
+    *pccl_version* is the detected PCCL (major, minor[, patch]) tuple; when
+    omitted it is auto-detected for the compatible NCCL version default.
     """
     cfg = dict(_default_version_config(runtime_api_version))
+    if not version_config or not version_config.get("nccl"):
+        auto_nccl = _compatible_nccl_version_for_pccl(pccl_version)
+        if auto_nccl:
+            cfg["nccl"] = auto_nccl
     if version_config:
         cfg.update(version_config)
 
@@ -262,13 +296,13 @@ def _generate_sdk_2_3_shim(name, fallback):
 
 def write_compat_wrapper_header(compat_dir, version_config=None,
                                 ppu_sdk_version=None, runtime_api_version=None,
-                                stub_probe=True):
+                                stub_probe=True, pccl_version=None):
     """Write compatible_wrapper.h and static compat headers to compat_dir/."""
     os.makedirs(compat_dir, exist_ok=True)
     header_path = os.path.join(compat_dir, "compatible_wrapper.h")
 
     content = _generate_compat_wrapper_header(
-        version_config, ppu_sdk_version, runtime_api_version
+        version_config, ppu_sdk_version, runtime_api_version, pccl_version
     )
     with open(header_path, "w") as f:
         f.write(content)
@@ -444,12 +478,13 @@ for _mapping in CUDA_TO_PPU_MAPPINGS:
         _PPU_TRIE.add(_src)
         _PPU_MAP[_src] = _dst
 
-for _kind, _min_version, _mapping in PPU_SDK_VERSION_MAPPINGS:
-    if _kind == "identifier":
-        for _src in _mapping:
-            _PPU_TRIE.add(_src)
-            # Base-map consumers have no SDK selection.
-            _PPU_MAP.setdefault(_src, _src)
+for _registry in (PPU_SDK_VERSION_MAPPINGS, PCCL_VERSION_MAPPINGS):
+    for _kind, _min_version, _mapping in _registry:
+        if _kind == "identifier":
+            for _src in _mapping:
+                _PPU_TRIE.add(_src)
+                # Base-map consumers have no SDK/PCCL selection.
+                _PPU_MAP.setdefault(_src, _src)
 
 for _kind, _min_version, _api_version, _mapping in PPU_SDK_RUNTIME_MAPPINGS:
     if _kind == "identifier":
@@ -462,16 +497,21 @@ _RE_PPU_PREPROCESSOR = re.compile(
 )
 
 
-def _get_versioned_mappings(kind, ppu_sdk_version, runtime_api_version=None):
+def _get_versioned_mappings(kind, ppu_sdk_version, runtime_api_version=None,
+                            pccl_version=None):
     """Version-gated mappings of *kind* active for the given versions."""
-    version = version_to_int(ppu_sdk_version)
     mappings = {}
+    version = version_to_int(ppu_sdk_version)
     for mapping_kind, min_version, mapping in PPU_SDK_VERSION_MAPPINGS:
         if mapping_kind == kind and version >= version_to_int(min_version):
             mappings.update(mapping)
     for mapping_kind, min_version, api_version, mapping in PPU_SDK_RUNTIME_MAPPINGS:
         if (mapping_kind == kind and version >= version_to_int(min_version)
                 and runtime_api_version == api_version):
+            mappings.update(mapping)
+    pccl = version_to_int(pccl_version)
+    for mapping_kind, min_version, mapping in PCCL_VERSION_MAPPINGS:
+        if mapping_kind == kind and pccl >= version_to_int(min_version):
             mappings.update(mapping)
     return mappings
 
@@ -872,14 +912,17 @@ def _iter_header_names(source: str):
         yield source_start, source_end, match.group("header")[1:-1]
 
 
-def _rewrite_include_directives(source: str, ppu_sdk_version=None) -> str:
+def _rewrite_include_directives(source: str, ppu_sdk_version=None,
+                                pccl_version=None) -> str:
     """Rewrite header paths in include directives and header probes."""
     from .cuda_to_ppu_mappings import CUDA_INCLUDE_MAP
 
     mapping = dict(CUDA_INCLUDE_MAP)
-    versioned_includes = _get_versioned_mappings("include", ppu_sdk_version)
+    versioned_includes = _get_versioned_mappings(
+        "include", ppu_sdk_version, pccl_version=pccl_version)
     mapping.update(versioned_includes)
-    include_prefixes = _get_versioned_mappings("include_prefix", ppu_sdk_version)
+    include_prefixes = _get_versioned_mappings(
+        "include_prefix", ppu_sdk_version, pccl_version=pccl_version)
     _sorted_pairs = sorted(mapping.items(), key=lambda kv: -len(kv[0]))
     masked = None
     parts = []
@@ -1272,10 +1315,12 @@ def preprocessor(
     inject_compat_include_ignores: Iterable[str] = (),
     compat_include_line: str = COMPAT_WRAPPER_INCLUDE_LINE,
     ppu_sdk_version=None,
+    pccl_version=None,
 ) -> SailifyResult:
     """Process a single CUDA source file and write the PPU equivalent.
 
-    An omitted *ppu_sdk_version* disables version-conditional mappings.
+    Omitted *ppu_sdk_version* / *pccl_version* disable the corresponding
+    version-conditional mappings.
 
     With *inject_compat_include*, header files (.h/.hpp/.cuh) additionally get
     the compat wrapper include (*compat_include_line*) prepended.
@@ -1315,7 +1360,8 @@ def preprocessor(
         )
 
     # 1b. Apply include-specific path rewrites BEFORE the trie step
-    output_source = _rewrite_include_directives(output_source, ppu_sdk_version)
+    output_source = _rewrite_include_directives(
+        output_source, ppu_sdk_version, pccl_version)
 
     # 2. Apply main CUDA→PPU mappings via the pre-compiled trie regex
     runtime_api_version = None
@@ -1323,7 +1369,7 @@ def preprocessor(
             and version_to_int(ppu_sdk_version) >= _SDK_2_3_VERSION_INT):
         runtime_api_version = detect_runtime_api_version()
     identifier_map = _get_versioned_mappings(
-        "identifier", ppu_sdk_version, runtime_api_version)
+        "identifier", ppu_sdk_version, runtime_api_version, pccl_version)
     _masked = _mask_comments_and_strings(output_source)
     _masked_identifiers = None
 
@@ -1348,7 +1394,7 @@ def preprocessor(
     # shadow longer ones; includes are masked (sailify renames headers
     # itself, never project files).
     identifier_prefixes = _get_versioned_mappings(
-        "identifier_prefix", ppu_sdk_version)
+        "identifier_prefix", ppu_sdk_version, pccl_version=pccl_version)
     if identifier_prefixes:
         _sorted_prefixes = sorted(identifier_prefixes, key=len, reverse=True)
         _prefix_regex = re.compile(
@@ -1546,6 +1592,7 @@ def sailify(
 
         if ppu_sdk_version is None:
             ppu_sdk_version = detect_ppu_sdk_version()
+        pccl_version = detect_pccl_version()
         if install_ppu_compat:
             runtime_api_version = detect_runtime_api_version()
             _print_detected_versions(ppu_sdk_version, runtime_api_version)
@@ -1555,6 +1602,7 @@ def sailify(
                 ppu_sdk_version=ppu_sdk_version,
                 runtime_api_version=runtime_api_version,
                 stub_probe=stub_probe,
+                pccl_version=pccl_version,
             )
         elif inject_compat_include:
             log.warning(
@@ -1579,6 +1627,7 @@ def sailify(
                 inject_compat_include_ignores=inject_compat_include_ignores or [],
                 compat_include_line=include_line,
                 ppu_sdk_version=ppu_sdk_version,
+                pccl_version=pccl_version,
             )
             results[os.path.abspath(filepath)] = res
 
@@ -1593,15 +1642,19 @@ def sailify(
     return results
 
 
-def _ensure_ppu_compat(output_directory: str, stub_probe: bool = True) -> None:
+def _ensure_ppu_compat(output_directory: str, stub_probe: bool = True,
+                       pccl_version=None) -> None:
     """(Re)generate .ppu_compat in output_directory with the detected PPU SDK version."""
     compat_dir = os.path.join(output_directory, ".ppu_compat")
     ppu_sdk_version = detect_ppu_sdk_version()
     runtime_api_version = detect_runtime_api_version()
+    if pccl_version is None:
+        pccl_version = detect_pccl_version()
     _print_detected_versions(ppu_sdk_version, runtime_api_version)
     write_compat_wrapper_header(compat_dir, ppu_sdk_version=ppu_sdk_version,
                                 runtime_api_version=runtime_api_version,
-                                stub_probe=stub_probe)
+                                stub_probe=stub_probe,
+                                pccl_version=pccl_version)
 
 
 def sailify_extra_files(
@@ -1620,8 +1673,10 @@ def sailify_extra_files(
     """
     output_directory = os.path.abspath(output_directory)
     ppu_sdk_version = detect_ppu_sdk_version()
+    pccl_version = detect_pccl_version()
     if install_ppu_compat:
-        _ensure_ppu_compat(output_directory, stub_probe=stub_probe)
+        _ensure_ppu_compat(output_directory, stub_probe=stub_probe,
+                           pccl_version=pccl_version)
     stats: Dict[str, list] = {}
     results = {}
 
@@ -1638,6 +1693,7 @@ def sailify_extra_files(
             inject_compat_include=inject_compat_include,
             inject_compat_include_ignores=inject_compat_include_ignores or [],
             ppu_sdk_version=ppu_sdk_version,
+            pccl_version=pccl_version,
         )
         results[filepath] = res
 
@@ -1731,8 +1787,10 @@ def sailify_extra_files_recursive(
     """
     output_directory = os.path.abspath(output_directory)
     ppu_sdk_version = detect_ppu_sdk_version()
+    pccl_version = detect_pccl_version()
     if install_ppu_compat:
-        _ensure_ppu_compat(output_directory, stub_probe=stub_probe)
+        _ensure_ppu_compat(output_directory, stub_probe=stub_probe,
+                           pccl_version=pccl_version)
     _header_include_dirs = header_include_dirs or []
     stats: Dict[str, list] = {}
     results = {}
@@ -1769,6 +1827,7 @@ def sailify_extra_files_recursive(
             inject_compat_include=inject_compat_include,
             inject_compat_include_ignores=inject_compat_include_ignores or [],
             ppu_sdk_version=ppu_sdk_version,
+            pccl_version=pccl_version,
         )
         results[filepath] = res
         processed_count += 1

@@ -15,6 +15,7 @@ import threading
 
 __all__ = [
     "DEFAULT_RUNTIME_API_VERSION",
+    "detect_pccl_version",
     "detect_ppu_sdk_version",
     "detect_runtime_api_version",
     "parse_version_string",
@@ -26,10 +27,15 @@ log = logging.getLogger(__name__)
 
 _SDK_ENV_VARS = ("PPU_SDK", "PPU_HOME")
 _VERSION_TXT_ENV_VARS = ("PPU_PATH",) + _SDK_ENV_VARS
+_PCCL_ENV_VARS = ("PCCL_PATH", "PCCL_HOME", "PCCL_ROOT")
+_PCCL_DEFAULT_HOME = "/usr/local/pccl"
 
 _HGCC_VERSION_RE = re.compile(r"Release version (\d+)\.(\d+)(?:\.(\d+))?")
 _RUNTIME_API_RE = re.compile(r"Runtime API version\s+v\s*(\d+)", re.IGNORECASE)
 _HGGCRT_VERSION_RE = re.compile(r"hggcrt_version\s*[:=]\s*v?(\d+)", re.IGNORECASE)
+_PCCL_VERSION_DEF_RE = re.compile(
+    r"^\s*#\s*define\s+PCCL_(MAJOR|MINOR|PATCH)\s+(\d+)", re.MULTILINE
+)
 
 DEFAULT_RUNTIME_API_VERSION = 3
 
@@ -137,6 +143,71 @@ def detect_ppu_sdk_version():
     version = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
     log.info("Detected PPU SDK version %s via %s --version",
              format_version_string(version), hgcc)
+    return version
+
+
+def _pccl_header_candidates():
+    candidates = []
+
+    def _add_root(root, subdirs):
+        if not root:
+            return
+        for sub in subdirs:
+            path = os.path.join(root, sub, "pccl.h") if sub \
+                else os.path.join(root, "pccl.h")
+            if path not in candidates:
+                candidates.append(path)
+
+    for var in _PCCL_ENV_VARS:
+        _add_root(os.environ.get(var), ("include", ""))
+    nccl_home = os.environ.get("NCCL_HOME")
+    if nccl_home:
+        _add_root(os.path.dirname(nccl_home.rstrip("/")), ("include",))
+    sdk_roots = []
+    for var in ("PPU_SDK", "PPU_HOME", "PPU_PATH"):
+        root = os.environ.get(var)
+        if root:
+            sdk_roots.append(root)
+    hgcc = _find_hgcc()
+    if hgcc:
+        sdk_roots.append(os.path.dirname(os.path.dirname(hgcc)))
+    for root in sdk_roots:
+        _add_root(root, ("include", "targets/x86_64-linux/include"))
+    _add_root(_PCCL_DEFAULT_HOME, ("include",))
+    return candidates
+
+
+def _find_pccl_header():
+    for path in _pccl_header_candidates():
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def detect_pccl_version():
+    """Detect the installed PCCL version from its ``pccl.h``;
+    (major, minor, patch) or None."""
+    header = _find_pccl_header()
+    if not header:
+        log.info("PCCL header not found; PCCL version unknown")
+        return None
+    try:
+        with open(header, "r", errors="replace") as fh:
+            content = fh.read()
+    except OSError as exc:
+        log.warning("Failed to read %s: %s", header, exc)
+        return None
+    parts = {}
+    for m in _PCCL_VERSION_DEF_RE.finditer(content):
+        parts[m.group(1)] = int(m.group(2))
+    if not all(k in parts for k in ("MAJOR", "MINOR", "PATCH")):
+        log.warning(
+            "Could not parse PCCL_MAJOR/MINOR/PATCH from %s", header
+        )
+        return None
+    version = (parts["MAJOR"], parts["MINOR"], parts["PATCH"])
+    log.info("Detected PCCL version %s via %s",
+             format_version_string(version), header)
     return version
 
 

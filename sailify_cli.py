@@ -110,7 +110,8 @@ def main():
     )
     parser.add_argument(
         "--nccl-version", type=str, default=None,
-        help="NCCL version for COMPATIBLE_NCCL_VERSION macro (e.g. 2.27.3).",
+        help="NCCL version for COMPATIBLE_NCCL_VERSION macro (e.g. 2.27.3). "
+             "Defaults from the detected PCCL version when omitted.",
     )
     parser.add_argument(
         "--video-version", type=str, default=None,

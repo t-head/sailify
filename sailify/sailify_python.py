@@ -26,7 +26,6 @@ from typing import Iterable, Iterator, Optional, Dict, List
 from .cuda_to_ppu_mappings import (
     CUDA_TO_PPU_MAPPINGS,
     PCCL_VERSION_MAPPINGS,
-    PPU_SDK_RUNTIME_MAPPINGS,
     PPU_SDK_VERSION_MAPPINGS,
 )
 from .unsupported_stubs import write_stubs_header
@@ -486,28 +485,17 @@ for _registry in (PPU_SDK_VERSION_MAPPINGS, PCCL_VERSION_MAPPINGS):
                 # Base-map consumers have no SDK/PCCL selection.
                 _PPU_MAP.setdefault(_src, _src)
 
-for _kind, _min_version, _api_version, _mapping in PPU_SDK_RUNTIME_MAPPINGS:
-    if _kind == "identifier":
-        for _src in _mapping:
-            _PPU_TRIE.add(_src)
-            _PPU_MAP.setdefault(_src, _src)
-
 _RE_PPU_PREPROCESSOR = re.compile(
     r"(?<!\w)(" + _PPU_TRIE.export_to_regex() + r")(?!\w)"
 )
 
 
-def _get_versioned_mappings(kind, ppu_sdk_version, runtime_api_version=None,
-                            pccl_version=None):
+def _get_versioned_mappings(kind, ppu_sdk_version, pccl_version=None):
     """Version-gated mappings of *kind* active for the given versions."""
     mappings = {}
     version = version_to_int(ppu_sdk_version)
     for mapping_kind, min_version, mapping in PPU_SDK_VERSION_MAPPINGS:
         if mapping_kind == kind and version >= version_to_int(min_version):
-            mappings.update(mapping)
-    for mapping_kind, min_version, api_version, mapping in PPU_SDK_RUNTIME_MAPPINGS:
-        if (mapping_kind == kind and version >= version_to_int(min_version)
-                and runtime_api_version == api_version):
             mappings.update(mapping)
     pccl = version_to_int(pccl_version)
     for mapping_kind, min_version, mapping in PCCL_VERSION_MAPPINGS:
@@ -1364,12 +1352,8 @@ def preprocessor(
         output_source, ppu_sdk_version, pccl_version)
 
     # 2. Apply main CUDA→PPU mappings via the pre-compiled trie regex
-    runtime_api_version = None
-    if (ppu_sdk_version is not None
-            and version_to_int(ppu_sdk_version) >= _SDK_2_3_VERSION_INT):
-        runtime_api_version = detect_runtime_api_version()
     identifier_map = _get_versioned_mappings(
-        "identifier", ppu_sdk_version, runtime_api_version, pccl_version)
+        "identifier", ppu_sdk_version, pccl_version=pccl_version)
     _masked = _mask_comments_and_strings(output_source)
     _masked_identifiers = None
 

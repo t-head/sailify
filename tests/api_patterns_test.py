@@ -1152,19 +1152,17 @@ def test_sdk23_sail_migration(tmp):
 
 
 # cuda_occupancy.h enum constants in CUDA spelling; HGGC_ from SDK 2.3 on.
-_SDK23_OCCUPANCY_COMMON = (
+_SDK23_OCCUPANCY_CONSTANTS = (
     "CACHE_PREFER_EQUAL CACHE_PREFER_L1 CACHE_PREFER_NONE CACHE_PREFER_SHARED "
     "FUNC_SHMEM_LIMIT_DEFAULT FUNC_SHMEM_LIMIT_OPTIN "
+    "OCC_LIMIT_BARRIERS OCC_LIMIT_BLOCKS OCC_LIMIT_REGISTERS "
+    "OCC_LIMIT_SHARED_MEMORY OCC_LIMIT_WARPS "
     "PARTITIONED_GC_NOT_SUPPORTED PARTITIONED_GC_OFF PARTITIONED_GC_ON "
     "PARTITIONED_GC_ON_STRICT PARTITIONED_GC_SUPPORTED "
     "SHAREDMEM_CARVEOUT_DEFAULT SHAREDMEM_CARVEOUT_HALF "
     "SHAREDMEM_CARVEOUT_MAX_L1 SHAREDMEM_CARVEOUT_MAX_SHARED"
 ).split()
 _SDK23_OCCUPANCY_HELPERS = "__occDivideRoundUp __occMin __occRoundUp".split()
-_SDK23_OCCUPANCY_V2_ONLY = (
-    "OCC_LIMIT_BARRIERS OCC_LIMIT_BLOCKS OCC_LIMIT_REGISTERS "
-    "OCC_LIMIT_SHARED_MEMORY OCC_LIMIT_WARPS"
-).split()
 _SDK23_OCCUPANCY_SOURCE = (
     "#include <cuda_occupancy.h>\n"
     "cudaOccFuncAttributes attr;\n"
@@ -1203,9 +1201,8 @@ _SDK23_OCCUPANCY_SOURCE = (
 )
 
 
-def _sdk23_occupancy_expected(version, runtime_api_version):
-    # Base mappings apply for every SDK; string literals are rewritten like
-    # identifiers, comments are left alone.
+def _sdk23_occupancy_expected(version):
+    # Base mappings apply for every SDK; comments are left alone.
     renames = {"cuda_occupancy.h": "hggc_occupancy.h",
                "__CUDA_OCC_MAJOR__": "__HGGC_OCC_MAJOR__",
                "__CUDA_OCC_MINOR__": "__HGGC_OCC_MINOR__"}
@@ -1213,10 +1210,8 @@ def _sdk23_occupancy_expected(version, runtime_api_version):
     for name in re.findall(r"\bcudaOcc\w+", _SDK23_OCCUPANCY_SOURCE):
         renames[name] = "hggc" + name[4:]
     if version is not None and version >= (2, 3, 0):
-        renames.update({n: "HGGC_" + n for n in _SDK23_OCCUPANCY_COMMON})
+        renames.update({n: "HGGC_" + n for n in _SDK23_OCCUPANCY_CONSTANTS})
         renames.update({n: "__hgOcc" + n[len("__occ"):] for n in _SDK23_OCCUPANCY_HELPERS})
-        if runtime_api_version == 2:
-            renames.update({n: "HGGC_" + n for n in _SDK23_OCCUPANCY_V2_ONLY})
     expected = []
     for line in _SDK23_OCCUPANCY_SOURCE.splitlines(True):
         if "/*" in line:
@@ -1233,22 +1228,19 @@ def test_sdk23_occupancy_enum_renames(tmp):
     import sailify.sailify_python as sp
 
     failures = []
-    # SDK 2.3 with either runtime API line, plus every older selection.
-    matrix = [(None, None), ((2, 1, 5), None), ((2, 2, 2), None),
-              ((2, 3, 0), None), ((2, 3, 0), 2), ((2, 3, 0), 3),
-              ((2, 3, 1), 2), ((2, 3, 0), 4)]
-    for version, api in matrix:
-        expected = _sdk23_occupancy_expected(version, api)
-        with patch.object(sp, "detect_runtime_api_version", return_value=api):
+    with patch.object(sp, "detect_runtime_api_version") as detect:
+        for version in (None, (2, 1, 5), (2, 2, 2), (2, 3, 0), (2, 3, 1)):
+            expected = _sdk23_occupancy_expected(version)
             converted = _sdk222_convert(sp, tmp, _SDK23_OCCUPANCY_SOURCE,
                                         ppu_sdk_version=version)
             again = _sdk222_convert(sp, tmp, converted, ppu_sdk_version=version)
-        if converted != expected:
-            failures.append("SDK %r / runtime API %r occupancy conversion:\n%s\nexpected:\n%s" %
-                            (version, api, converted, expected))
-        if again != converted:
-            failures.append("SDK %r / runtime API %r occupancy conversion not idempotent" %
-                            (version, api))
+            if converted != expected:
+                failures.append("SDK %r occupancy conversion:\n%s\nexpected:\n%s" %
+                                (version, converted, expected))
+            if again != converted:
+                failures.append("SDK %r occupancy conversion not idempotent" % (version,))
+        if detect.called:
+            failures.append("occupancy conversion must not detect the runtime API version")
 
     # The enum tags and the version macros are plain base mappings.
     for name in ("cudaOccCacheConfig_enum", "cudaOccCarveoutConfig_enum",
@@ -1260,34 +1252,13 @@ def test_sdk23_occupancy_enum_renames(tmp):
     for name in ("__CUDA_OCC_MAJOR__", "__CUDA_OCC_MINOR__"):
         if mappings.CUDA_IDENTIFIER_MAP.get(name) != name.replace("CUDA", "HGGC"):
             failures.append("base mapping missing " + name)
-    # The resolver picks the runtime-API-gated group by that version only.
-    occ_limit_map = dict(mappings.PPU_SDK_OCC_LIMIT_IDENTIFIER_MAP)
-    if occ_limit_map != {n: "HGGC_" + n for n in _SDK23_OCCUPANCY_V2_ONLY}:
-        failures.append("OCC_LIMIT mapping must contain exactly the five names")
-    common = dict(mappings.PPU_SDK_2_3_IDENTIFIER_MAP)
-    for name in _SDK23_OCCUPANCY_COMMON:
-        if common.get(name) != "HGGC_" + name:
+    sdk23 = mappings.PPU_SDK_2_3_IDENTIFIER_MAP
+    for name in _SDK23_OCCUPANCY_CONSTANTS:
+        if sdk23.get(name) != "HGGC_" + name:
             failures.append("SDK 2.3 mapping missing " + name)
-        if name in occ_limit_map:
-            failures.append(name + " must not depend on the runtime API")
     for name in _SDK23_OCCUPANCY_HELPERS:
-        if common.get(name) != "__hgOcc" + name[len("__occ"):]:
+        if sdk23.get(name) != "__hgOcc" + name[len("__occ"):]:
             failures.append("SDK 2.3 mapping missing " + name)
-    for api, present in ((2, True), (3, False), (None, False)):
-        got = sp._get_versioned_mappings("identifier", (2, 3, 0), api)
-        if (got.get("OCC_LIMIT_WARPS") == "HGGC_OCC_LIMIT_WARPS") != present:
-            failures.append("runtime API %r selected the OCC_LIMIT mapping wrongly" % (api,))
-    for version, api in (((2, 2, 2), 2), (None, 2)):
-        got = sp._get_versioned_mappings("identifier", version, api)
-        if "OCC_LIMIT_WARPS" in got or "CACHE_PREFER_L1" in got:
-            failures.append("SDK %r activated SDK 2.3 occupancy mappings" % (version,))
-    for kind in ("identifier_prefix", "include", "include_prefix", "namespace"):
-        got = sp._get_versioned_mappings(kind, (2, 3, 0), 2)
-        if got != sp._get_versioned_mappings(kind, (2, 3, 0)):
-            failures.append("runtime API leak into %s mappings" % kind)
-    for name in occ_limit_map:
-        if name not in sp._PPU_MAP or not sp._PPU_TRIE.search(name):
-            failures.append(name + " missing entry in map/trie")
     return failures
 
 

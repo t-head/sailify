@@ -130,7 +130,10 @@ def _find_sdk_dir(subdir, is_sdk_dir):
         if hgcc:
             # Builds of the same release can ship different header sets.
             exact = subdir == "include"
-            selected = _hgcc_version(os.path.join(home, "bin", "hgcc"), exact=exact)
+            # Preserve the library probe's original lookup through lib/..
+            # even when lib is a symlink into a target-specific directory.
+            root = home if exact else os.path.join(cand, "..")
+            selected = _hgcc_version(os.path.join(root, "bin", "hgcc"), exact=exact)
             current = _hgcc_version(hgcc, exact=exact)
             if selected is None or current is None or selected != current:
                 log.warning(

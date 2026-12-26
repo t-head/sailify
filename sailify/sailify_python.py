@@ -332,18 +332,17 @@ def write_compat_wrapper_header(compat_dir, version_config=None,
     native_headers = probe_sdk_headers(src.name for src in fallbacks)
     if ppu_sdk_version is not None and (stub_probe or native_headers):
         detected = detect_ppu_sdk_version()
-        mismatch = version_to_int(detected) != version_to_int(ppu_sdk_version)
-        if detected is not None and mismatch:
+        if detected is None or version_to_int(detected) != version_to_int(ppu_sdk_version):
             # An explicit cross-target version must not inherit the host SDK's headers.
             native_headers.clear()
-        if stub_probe and (detected is None or mismatch):
-            log.warning(
-                "stub probe: requested PPU SDK %s differs from the installed %s; "
-                "falling back to version-gated legacy stubs",
-                format_version_string(ppu_sdk_version),
-                format_version_string(detected) if detected else "unknown",
-            )
-            stub_probe = False
+            if stub_probe:
+                log.warning(
+                    "stub probe: requested PPU SDK %s differs from the installed %s; "
+                    "falling back to version-gated legacy stubs",
+                    format_version_string(ppu_sdk_version),
+                    format_version_string(detected) if detected else "unknown",
+                )
+                stub_probe = False
 
     write_stubs_header(compat_dir, stub_probe=stub_probe)
     _install_sdk_fallbacks(compat_dir, fallbacks, native_headers)

@@ -134,9 +134,10 @@ provides `hggc_fp4.h` but lacks `hggc_device_runtime_api.h`, only the latter
 needs a fallback. The converted include names stay the same.
 
 Sailify looks next to the resolved `hgcc` installation first, then checks
-`PPU_PATH`, `PPU_SDK` and `PPU_HOME` in order. If no SDK headers are found or
-the detected SDK version differs from the requested version, sailify installs
-all fallbacks. Regenerate after switching SDKs to remove obsolete copies.
+`PPU_PATH`, `PPU_SDK` and `PPU_HOME` in order. When `hgcc` is a wrapper, its
+version output must match the environment SDK's compiler output. If no SDK
+headers are found or an explicit target version cannot be matched, sailify
+installs all fallbacks. Regenerate after switching SDKs to remove obsolete copies.
 Cleanup leaves locally modified headers in place.
 
 ### PPU SDK Version Detection

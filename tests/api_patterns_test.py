@@ -1486,6 +1486,9 @@ def test_sdk_fallback_headers(tmp):
         check(fallbacks - {fp4}, stub_probe=False)
         (include / device).touch()
         check(fallbacks - {fp4, device})
+        # A header-only installation cannot verify an explicit target.
+        with patch.object(sp, "detect_ppu_sdk_version", return_value=None):
+            check(fallbacks, ppu_sdk_version=(2, 1), stub_probe=False)
         (include / fp4).unlink()
         check(fallbacks - {device})
         (compat / fp4).write_text("// local override\n")
@@ -1503,15 +1506,15 @@ def test_sdk_fallback_headers(tmp):
     other.mkdir(parents=True)
     (other / "hgperf_host.h").touch()
     with patch.dict(os.environ, {"PATH": str(root), "PPU_PATH": str(other.parent)}, clear=True), \
-            patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)):
+            patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 2, 0)):
         check(fallbacks, ppu_sdk_version=(2, 1), stub_probe=False)
-        check(fallbacks - {fp4, device}, ppu_sdk_version=(2, 3), stub_probe=False)
+        check(fallbacks - {fp4, device}, ppu_sdk_version=(2, 2), stub_probe=False)
     with patch.dict(os.environ, {"PATH": ""}, clear=True):
         check(fallbacks)
 
     source = "#include <cuda_fp4.h>\n#include <cuda_device_runtime_api.h>\n"
     expected = f"#include <{fp4}>\n#include <{device}>\n"
-    for version in ((2, 1), (2, 3), None):
+    for version in ((2, 1), (2, 2), None):
         if sp._rewrite_include_directives(source, ppu_sdk_version=version) != expected:
             failures.append(f"missing fallback include mapping for {version}")
     return failures

@@ -64,8 +64,8 @@ def _is_sdk_lib_dir(path):
         return False
 
 
-def _hgcc_version(hgcc_path):
-    """Normalized ``(major, minor, patch)`` of ``Release version X.Y[.Z]``, or None."""
+def _hgcc_version(hgcc_path, *, exact=False):
+    """Return the normalized release or the full compiler banner for build matching."""
     try:
         proc = subprocess.run(
             [hgcc_path, "--version"], capture_output=True, text=True, timeout=30
@@ -75,6 +75,8 @@ def _hgcc_version(hgcc_path):
     m = _HGCC_VERSION_RE.search(proc.stdout or "")
     if not m:
         return None
+    if exact:
+        return proc.stdout.strip() if proc.returncode == 0 else None
     major, minor, patch = m.groups()
     return (int(major), int(minor), int(patch) if patch else 0)
 
@@ -126,8 +128,10 @@ def _find_sdk_dir(subdir, is_sdk_dir):
         # version is baked into the header, so require a version match.
         # An unreadable version on either side cannot prove the match.
         if hgcc:
-            selected = _hgcc_version(os.path.join(cand, "..", "bin", "hgcc"))
-            current = _hgcc_version(hgcc)
+            # Builds of the same release can ship different header sets.
+            exact = subdir == "include"
+            selected = _hgcc_version(os.path.join(home, "bin", "hgcc"), exact=exact)
+            current = _hgcc_version(hgcc, exact=exact)
             if selected is None or current is None or selected != current:
                 log.warning(
                     "Skipping SDK %s probe: %s does not match %s", subdir, var, hgcc,

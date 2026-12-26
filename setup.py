@@ -20,6 +20,7 @@ setup(
     py_modules=['sailify_cli'],
     package_data={
         'sailify': ['*.tpl', '*.h'],
+        'sailify.sdk_fallbacks': ['*.h'],
         'sailify.unsupported_stubs': ['*.json'],
     },
     include_package_data=True,

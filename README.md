@@ -126,20 +126,6 @@ hgcc -I/path/to/output/.ppu_compat -include compatible_wrapper.h ...
 
 Alternatively, `--inject-compat-include` embeds `#include <.ppu_compat/compatible_wrapper.h>` as the first line of every converted header (idempotent across re-runs), so only `-I/path/to/output` — the compat dir's parent — is needed.
 
-### SDK fallback headers
-
-Sailify checks each header in `sailify/sdk_fallbacks/` against the selected SDK's
-`include/` directory, even with `--stub-probe off`. For example, if the SDK
-provides `hggc_fp4.h` but lacks `hggc_device_runtime_api.h`, only the latter
-needs a fallback. The converted include names stay the same.
-
-Sailify looks next to the resolved `hgcc` installation first, then checks
-`PPU_PATH`, `PPU_SDK` and `PPU_HOME` in order. When `hgcc` is a wrapper, its
-version output must match the environment SDK's compiler output. If no SDK
-headers are found or an explicit target version cannot be matched, sailify
-installs all fallbacks. Regenerate after switching SDKs to remove obsolete copies.
-Cleanup leaves locally modified headers in place.
-
 ### PPU SDK Version Detection
 
 `ppu_sdk_fixups.h` contains shims whose behavior depends on the PPU SDK release. sailify resolves the SDK version when generating `.ppu_compat/` and bakes it into `compatible_wrapper.h` as `PPU_SDK_VERSION` (`major * 10000 + minor * 100 + patch`, e.g. 2.1 → 20100, 2.1.1 → 20101, 2.2 → 20200; 0 = unknown):

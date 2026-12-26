@@ -138,10 +138,15 @@ def test_sdk_dir_rejects_version_mismatch(tmp):
     sdk_a = _make_sdk(tmp, version="2.2")
     sdk_b = _make_sdk(tmp, version="2.1")
     wrap = _make_wrapper(tmp, sdk_a)
+    os.makedirs(os.path.join(sdk_b, "include"))
+    with open(os.path.join(sdk_b, "include", "hggc_fp4.h"), "w") as f:
+        f.write("// SDK header\n")
     with _Env(PATH=wrap + ":/usr/bin:/bin", PPU_PATH=sdk_b):
         d = P.find_sdk_lib_dir()
         if d is not None:
             failures.append("mismatched env SDK accepted: %r" % (d,))
+        if P.probe_sdk_headers(["hggc_fp4.h"]):
+            failures.append("accepted a header from a mismatched environment SDK")
     return failures
 
 

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1457,6 +1458,65 @@ def test_has_include_literal_operands(tmp):
     return failures
 
 
+def test_sdk_fallback_headers(tmp):
+    import sailify.sailify_python as sp
+
+    failures = []
+    root = Path(tmp) / "fallbacks"
+    include = root / "sdk" / "include"
+    include.mkdir(parents=True)
+    compat = root / ".ppu_compat"
+    fp4 = "hggc_fp4.h"
+    device = "hggc_device_runtime_api.h"
+    fallbacks = {fp4, device, "hgperf_common.h", "hgperf_host.h"}
+
+    def check(expected, **options):
+        sp.write_compat_wrapper_header(compat, **options)
+        installed = {name for name in fallbacks if (compat / name).is_file()}
+        if installed != expected:
+            failures.append(f"expected fallbacks {expected}, got {installed}")
+        for name in ("mma.h", "ppu_sdk_fixups.h"):
+            if not (compat / name).is_file():
+                failures.append("missing unconditional header " + name)
+
+    # Regenerate in place as individual SDK headers appear and disappear.
+    with patch.dict(os.environ, {"PATH": "", "PPU_SDK": str(include.parent)}, clear=True):
+        check(fallbacks)
+        (include / fp4).write_text("// native FP4\n")
+        check(fallbacks - {fp4}, stub_probe=False)
+        (include / device).touch()
+        check(fallbacks - {fp4, device})
+        (include / fp4).unlink()
+        check(fallbacks - {device})
+        (compat / fp4).write_text("// local override\n")
+        (include / fp4).touch()
+        check(fallbacks - {device})
+        if (compat / fp4).read_text() != "// local override\n":
+            failures.append("changed a user-provided header")
+
+    # A symlinked compiler selects a single SDK even when PPU_PATH differs.
+    compiler = include.parent / "bin" / "hgcc"
+    compiler.parent.mkdir()
+    compiler.touch(mode=0o755)
+    (root / "hgcc").symlink_to(compiler)
+    other = root / "other" / "include"
+    other.mkdir(parents=True)
+    (other / "hgperf_host.h").touch()
+    with patch.dict(os.environ, {"PATH": str(root), "PPU_PATH": str(other.parent)}, clear=True), \
+            patch.object(sp, "detect_ppu_sdk_version", return_value=(2, 3, 0)):
+        check(fallbacks, ppu_sdk_version=(2, 1), stub_probe=False)
+        check(fallbacks - {fp4, device}, ppu_sdk_version=(2, 3), stub_probe=False)
+    with patch.dict(os.environ, {"PATH": ""}, clear=True):
+        check(fallbacks)
+
+    source = "#include <cuda_fp4.h>\n#include <cuda_device_runtime_api.h>\n"
+    expected = f"#include <{fp4}>\n#include <{device}>\n"
+    for version in ((2, 1), (2, 3), None):
+        if sp._rewrite_include_directives(source, ppu_sdk_version=version) != expected:
+            failures.append(f"missing fallback include mapping for {version}")
+    return failures
+
+
 def test_sdk23_compat_shims(tmp):
     import sailify.sailify_python as sp
 
@@ -2379,6 +2439,7 @@ def main(argv):
             ("include_comment_splice_operands", lambda: test_include_comment_splice_operands(tmp)),
             ("has_include_literal_operands", lambda: test_has_include_literal_operands(tmp)),
             ("sdk23_compat_shims", lambda: test_sdk23_compat_shims(tmp)),
+            ("sdk_fallback_headers", lambda: test_sdk_fallback_headers(tmp)),
             ("sdk23_occupancy_enum_renames", lambda: test_sdk23_occupancy_enum_renames(tmp)),
             ("sdk_versions_with_compat_disabled", lambda: test_sdk_versions_with_compat_disabled(tmp)),
             ("sdk_direct_concurrent_versions", lambda: test_sdk_direct_concurrent_versions(tmp)),

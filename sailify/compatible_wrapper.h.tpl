@@ -35,6 +35,13 @@
                          + (PPU_SDK_VERSION_PATCH))
 #endif
 
+/* ── hggcrt Runtime API version ──
+ * Detected by sailify; gates runtime-generation-conditional fixups.
+ * Private name: the SDK headers define their own HGGCRT_VERSION. */
+#ifndef PPU_SDK_HGGCRT_VERSION
+#define PPU_SDK_HGGCRT_VERSION {hggcrt_version}
+#endif
+
 /* ── Version macros ── */
 
 #define COMPATIBLE_VERSION         {cuda_ver}
@@ -97,6 +104,8 @@
       #define COMPATIBLE_ARCH 800
     #elif __HGGC_ARCH__ == 150
       #define COMPATIBLE_ARCH 890
+    #elif __HGGC_ARCH__ == 170
+      #define COMPATIBLE_ARCH 900
     #else
       #define COMPATIBLE_ARCH __HGGC_ARCH__
     #endif

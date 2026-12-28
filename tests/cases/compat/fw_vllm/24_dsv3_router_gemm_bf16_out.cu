@@ -60,10 +60,6 @@ __global__ __launch_bounds__(128, 1) void router_gemm_kernel_bf16_output(
     k_bases[ki] = ki * k_elems_per_k_iteration + tid * VPT;
   }
 
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  cudaGridDependencySynchronize();
-#endif
-
   
   for (int ki = 0; ki < k_iterations; ki++) {
     int const k_base = k_bases[ki];
@@ -145,9 +141,6 @@ __global__ __launch_bounds__(128, 1) void router_gemm_kernel_bf16_output(
       out[m * kNumExperts + n_idx] = __float2bfloat16(final_sum);
     }
   }
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  cudaTriggerProgrammaticLaunchCompletion();
-#endif
 }
 
 template <typename T, int kNumTokens, int kNumExperts, int kHiddenDim>

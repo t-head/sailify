@@ -1,4 +1,4 @@
-"""Probe the PPU SDK's shared libraries for exported API symbols.
+"""Probe the PPU SDK for headers and exported API symbols.
 
 Symbols come from ``nm -D --defined-only`` on each host library.  The SDK
 is located like the version detection: hgcc on PATH (symlink resolved),
@@ -13,10 +13,10 @@ from ..ppu_sdk_version import _HGCC_VERSION_RE, _find_hgcc
 
 log = logging.getLogger(__name__)
 
-__all__ = ["probe_supported_apis", "find_sdk_lib_dir", "ProbeResult"]
+__all__ = ["probe_supported_apis", "find_sdk_lib_dir", "probe_sdk_headers", "ProbeResult"]
 
 # Extra env vars that may point at the SDK root (checked after hgcc).
-_LIB_DIR_ENV_VARS = ("PPU_PATH", "PPU_SDK", "PPU_HOME")
+_SDK_DIR_ENV_VARS = ("PPU_PATH", "PPU_SDK", "PPU_HOME")
 
 # stub JSON "library" key -> candidate .so basenames under <sdk>/lib.
 # Libraries without a host .so (cufftw, cufile) are probe-unavailable and
@@ -64,8 +64,8 @@ def _is_sdk_lib_dir(path):
         return False
 
 
-def _hgcc_version(hgcc_path):
-    """Normalized ``(major, minor, patch)`` of ``Release version X.Y[.Z]``, or None."""
+def _hgcc_version(hgcc_path, *, exact=False):
+    """Return the normalized release or the full compiler banner for build matching."""
     try:
         proc = subprocess.run(
             [hgcc_path, "--version"], capture_output=True, text=True, timeout=30
@@ -75,6 +75,8 @@ def _hgcc_version(hgcc_path):
     m = _HGCC_VERSION_RE.search(proc.stdout or "")
     if not m:
         return None
+    if exact:
+        return proc.stdout.strip() if proc.returncode == 0 else None
     major, minor, patch = m.groups()
     return (int(major), int(minor), int(patch) if patch else 0)
 
@@ -88,31 +90,54 @@ def find_sdk_lib_dir():
     candidate must contain a PPU host library; probing never mixes
     installations.
     """
+    return _find_sdk_dir("lib", _is_sdk_lib_dir)
+
+
+def probe_sdk_headers(names):
+    """Return the requested headers supplied by one SDK, even without host libraries."""
+    names = set(names)
+
+    def is_sdk_include_dir(path):
+        # A wrapper in /usr/local/bin can have an unrelated ../include.
+        return any(os.path.isfile(os.path.join(path, name))
+                   for name in ("hggc_runtime.h", *names))
+
+    include = _find_sdk_dir("include", is_sdk_include_dir)
+    if include is None:
+        return set()
+    return {name for name in names if os.path.isfile(os.path.join(include, name))}
+
+
+def _find_sdk_dir(subdir, is_sdk_dir):
     hgcc = _find_hgcc()
     if hgcc:
         cand = os.path.normpath(
-            os.path.join(os.path.dirname(os.path.realpath(hgcc)), "..", "lib")
+            os.path.join(os.path.dirname(os.path.realpath(hgcc)), "..", subdir)
         )
-        if _is_sdk_lib_dir(cand):
+        if is_sdk_dir(cand):
             return cand
-    for var in _LIB_DIR_ENV_VARS:
+    for var in _SDK_DIR_ENV_VARS:
         home = os.environ.get(var)
         if not home:
             continue
-        cand = os.path.join(home, "lib")
-        if not _is_sdk_lib_dir(cand):
+        cand = os.path.join(home, subdir)
+        if not is_sdk_dir(cand):
             continue
         # hgcc on PATH (e.g. a wrapper) may belong to a different SDK than
         # the environment points at; the probe must describe the SDK whose
         # version is baked into the header, so require a version match.
         # An unreadable version on either side cannot prove the match.
         if hgcc:
-            selected = _hgcc_version(os.path.join(cand, "..", "bin", "hgcc"))
-            current = _hgcc_version(hgcc)
+            # Builds of the same release can ship different header sets.
+            exact = subdir == "include"
+            # Preserve the library probe's original lookup through lib/..
+            # even when lib is a symlink into a target-specific directory.
+            root = home if exact else os.path.join(cand, "..")
+            selected = _hgcc_version(os.path.join(root, "bin", "hgcc"), exact=exact)
+            current = _hgcc_version(hgcc, exact=exact)
             if selected is None or current is None or selected != current:
                 log.warning(
-                    "stub probe: %s points at a different SDK than %s; keeping "
-                    "the legacy stub set", var, hgcc,
+                    "Skipping SDK %s probe: %s does not match %s", subdir, var, hgcc,
                 )
                 return None
         return cand

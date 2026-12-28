@@ -21,6 +21,7 @@ import logging
 import fnmatch
 from bisect import bisect_right
 from enum import Enum
+from pathlib import Path
 from typing import Iterable, Iterator, Optional, Dict, List
 
 from .cuda_to_ppu_mappings import (
@@ -29,6 +30,7 @@ from .cuda_to_ppu_mappings import (
     PPU_SDK_VERSION_MAPPINGS,
 )
 from .unsupported_stubs import write_stubs_header
+from .unsupported_stubs.probe import probe_sdk_headers
 from .ppu_sdk_version import (
     DEFAULT_RUNTIME_API_VERSION,
     detect_pccl_version,
@@ -253,8 +255,24 @@ def _generate_compat_wrapper_header(version_config=None, ppu_sdk_version=None,
     )
 
 
-# Static compat headers that ship alongside compatible_wrapper.h
-_COMPAT_STATIC_HEADERS = ["hgperf_common.h", "hgperf_host.h", "ppu_sdk_fixups.h", "mma.h", "hggc_fp4.h", "hggc_device_runtime_api.h"]
+# Always install the fixups and the include_next forwarding shim.
+_COMPAT_STATIC_HEADERS = ["ppu_sdk_fixups.h", "mma.h"]
+
+
+def _install_sdk_fallbacks(compat_dir, fallbacks, native_headers):
+    """Install only missing SDK headers, retiring unmodified copies on upgrade."""
+    for src in fallbacks:
+        dst = Path(compat_dir) / src.name
+        if dst.is_symlink():
+            continue
+        if src.name in native_headers:
+            if dst.is_file() and dst.read_bytes() == src.read_bytes():
+                dst.unlink()
+                log.info("Removed stale SDK fallback %s", dst)
+            continue
+        shutil.copy2(src, dst)
+        log.info("Copied SDK fallback %s to %s", src.name, compat_dir)
+
 
 _SDK_2_3_VERSION_INT = 20300
 
@@ -310,18 +328,24 @@ def write_compat_wrapper_header(compat_dir, version_config=None,
     else:
         log.info("Generated default compatible_wrapper.h in %s", compat_dir)
 
-    if stub_probe and ppu_sdk_version is not None:
+    fallbacks = sorted((Path(__file__).parent / "sdk_fallbacks").glob("*.h"))
+    native_headers = probe_sdk_headers(src.name for src in fallbacks)
+    if ppu_sdk_version is not None and (stub_probe or native_headers):
         detected = detect_ppu_sdk_version()
         if detected is None or version_to_int(detected) != version_to_int(ppu_sdk_version):
-            log.warning(
-                "stub probe: requested PPU SDK %s differs from the installed %s; "
-                "falling back to version-gated legacy stubs",
-                format_version_string(ppu_sdk_version),
-                format_version_string(detected) if detected else "unknown",
-            )
-            stub_probe = False
+            # An explicit cross-target version must not inherit the host SDK's headers.
+            native_headers.clear()
+            if stub_probe:
+                log.warning(
+                    "stub probe: requested PPU SDK %s differs from the installed %s; "
+                    "falling back to version-gated legacy stubs",
+                    format_version_string(ppu_sdk_version),
+                    format_version_string(detected) if detected else "unknown",
+                )
+                stub_probe = False
 
     write_stubs_header(compat_dir, stub_probe=stub_probe)
+    _install_sdk_fallbacks(compat_dir, fallbacks, native_headers)
 
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
     for hdr in _COMPAT_STATIC_HEADERS:

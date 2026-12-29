@@ -3,7 +3,11 @@
 #include <thrust/version.h>
 #include <cub/version.cuh>
 #include <cub/util_namespace.cuh>
+#if CUB_VERSION >= 300000
+#include <cuda/functional>
+#else
 #include <cub/thread/thread_operators.cuh>
+#endif
 
 CUB_NAMESPACE_BEGIN
 struct cccl_macro_pod {
@@ -17,7 +21,11 @@ TEST(cccl_macro_api, version_macros) {
 }
 
 TEST(cccl_macro_api, ns_qualifier) {
+    CUB_NS_QUALIFIER::cccl_macro_pod p;
+#if CUB_VERSION >= 300000
+    cuda::minimum<> min_op;
+#else
     CUB_NS_QUALIFIER::Min min_op;
-    cub::cccl_macro_pod p;
+#endif
     p.v = min_op(1, 2);
 }

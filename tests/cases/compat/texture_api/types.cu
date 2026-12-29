@@ -8,6 +8,7 @@ TEST(texture_api, c_types) {
     desc.addressMode[0] = cudaAddressModeWrap;
     desc.addressMode[1] = cudaAddressModeClamp;
     desc.filterMode = cudaFilterModePoint;
+    desc.mipmapFilterMode = cudaFilterModeLinear;
     desc.readMode = cudaReadModeElementType;
     desc.normalizedCoords = 0;
     cudaTextureObject_t obj = 0;
@@ -15,9 +16,12 @@ TEST(texture_api, c_types) {
     (void)obj;
 }
 
+// Only HGGCRT v2 still provides the legacy texture reference.
+#if PPU_SDK_HGGCRT_VERSION == 2
 TEST(texture_api, texture_reference) {
     struct textureReference ref;
     ref.normalized = 0;
     ref.filterMode = cudaFilterModeLinear;
     (void)ref;
 }
+#endif
